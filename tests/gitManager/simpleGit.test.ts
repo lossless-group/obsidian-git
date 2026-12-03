@@ -2,10 +2,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import path from "path";
 import {
     simpleGit,
+    GitPluginError,
     type SimpleGit as SimpleGitClient,
     type SimpleGitProgressEvent,
 } from "simple-git";
 import { describe, expect, it, vi } from "vitest";
+import { GitActions } from "../../src/gitActions";
 import { GitOperation, type GitProgress } from "../../src/types";
 import { SimpleGit } from "../../src/gitManager/simpleGit";
 import { withCleanup } from "../helpers/cleanup";
@@ -22,6 +24,7 @@ function createManager(
     (
         plugin.app as unknown as {
             vault: {
+                getAbstractFileByPath(): null;
                 adapter: {
                     getBasePath(): string;
                     exists(filePath: string): Promise<boolean>;
@@ -29,6 +32,7 @@ function createManager(
             };
         }
     ).vault = {
+        getAbstractFileByPath: () => null,
         adapter: {
             getBasePath: () => vaultPath,
             exists: (filePath: string) =>
@@ -126,6 +130,199 @@ async function createPullConflict(repo: {
     await remoteGit.push(["--quiet"]);
 }
 
+describe("SimpleGit.setGitInstance", () => {
+    it("accepts a custom base path above the vault (#1241)", async () => {
+        const { manager, repo } = withCleanup(
+            await createSimpleGitTestContext({
+                getVaultOptions: (repo) => {
+                    repo.write("obsidian/vault/note.md", "vault\n");
+                    return {
+                        vaultPath: path.join(repo.repoPath, "obsidian/vault"),
+                        basePath: "../..",
+                    };
+                },
+            })
+        );
+
+        expect(manager.absoluteRepoPath).toBe(repo.repoPath);
+        expect(await manager.git.revparse("--show-toplevel")).toBe(
+            repo.repoPath
+        );
+    });
+});
+
+describe("SimpleGit inactivity timeout", () => {
+    async function createContext(timeout: number, script: string[]) {
+        const context = withCleanup(await createSimpleGitTestContext());
+        const { repo, plugin, manager } = context;
+        const fakeSsh = path.join(repo.dir, "fake-ssh.mjs");
+        writeFileSync(
+            fakeSsh,
+            [
+                'import { tmpdir } from "node:os";',
+                "process.chdir(tmpdir());",
+                // Exit if Git closes the transport after being interrupted.
+                "process.stdin.resume();",
+                'process.stdin.on("end", () => process.exit(0));',
+                'process.stdin.on("close", () => process.exit(0));',
+                ...script,
+            ].join("\n")
+        );
+        await repo.raw([
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://example.invalid/repo",
+        ]);
+        plugin.localStorage.getEnvVars = () => [
+            "SSH_ASKPASS=obsidian-git-test-askpass",
+            "GIT_SSH_VARIANT=ssh",
+            `GIT_SSH_COMMAND="${process.execPath}" "${fakeSsh}"`,
+        ];
+        plugin.settings.gitTimeout = timeout;
+        await manager.setGitInstance();
+        return context;
+    }
+
+    it.each(["pull", "fetch", "push"] as const)(
+        "aborts a silent %s and allows the same client to continue",
+        async (operation) => {
+            const { repo, plugin, manager } = await createContext(1, [
+                "setTimeout(() => process.exit(0), 5000);",
+            ]);
+            const statusBar = addStatusBar(plugin);
+            const client = manager.git;
+
+            const result = manager[operation]();
+            await expect(result).rejects.toMatchObject({
+                plugin: "timeout",
+            });
+            await expect(result).rejects.toThrow(
+                "Git command timed out after 1 second without output."
+            );
+
+            expect(plugin.setPluginState.mock.calls).toEqual([
+                [{ operation: GitOperation[operation] }],
+                [{ operation: GitOperation.idle }],
+            ]);
+            expect(statusBar.clearProgress).toHaveBeenCalledWith(false);
+            expect(manager.git).toBe(client);
+            expect((await manager.status()).changed).toEqual([]);
+            await repo.raw(["remote", "set-url", "origin", repo.remotePath]);
+            await expect(manager.fetch()).resolves.toBeUndefined();
+        },
+        15000
+    );
+
+    it("keeps a command alive while stderr output resets the timer", async () => {
+        const { manager } = await createContext(1, [
+            'const progress = setInterval(() => process.stderr.write("progress\\n"), 200);',
+            "setTimeout(() => {",
+            "    clearInterval(progress);",
+            '    process.stderr.write("transport finished\\n");',
+            "    process.exitCode = 1;",
+            "    process.stdin.destroy();",
+            "}, 1600);",
+        ]);
+
+        // The deliberately invalid transport fails normally after running for
+        // longer than the timeout; it must reach the final output first.
+        await expect(manager.fetch()).rejects.toThrow("transport finished");
+    }, 15000);
+
+    it("disables the timeout when set to zero", async () => {
+        const { manager } = await createContext(0, [
+            "setTimeout(() => {",
+            '    process.stderr.write("transport finished\\n");',
+            "    process.exitCode = 1;",
+            "    process.stdin.destroy();",
+            "}, 1600);",
+        ]);
+
+        await expect(manager.fetch()).rejects.toThrow("transport finished");
+        await expect(manager.git.revparse("HEAD")).resolves.toMatch(
+            /^[a-f0-9]+$/
+        );
+    }, 15000);
+
+    it("preserves ordinary Git errors", async () => {
+        const { manager } = withCleanup(await createSimpleGitTestContext());
+
+        const result = manager.git.revparse("refs/heads/missing");
+        await expect(result).rejects.not.toBeInstanceOf(GitPluginError);
+        await expect(result).rejects.toThrow("unknown revision");
+    });
+});
+
+describe("SimpleGit filesystem paths in a nested vault", () => {
+    async function createContext() {
+        return withCleanup(
+            await createSimpleGitTestContext({
+                getVaultOptions: (repo) => {
+                    repo.write("obsidian/vault/note.md", "vault\n");
+                    mkdirSync(
+                        path.join(
+                            repo.repoPath,
+                            "obsidian/vault/.obsidian/plugins/obsidian-git"
+                        ),
+                        { recursive: true }
+                    );
+                    return {
+                        vaultPath: path.join(repo.repoPath, "obsidian/vault"),
+                    };
+                },
+            })
+        );
+    }
+
+    it("applies a patch stored inside the vault to the repository index", async () => {
+        const { repo, manager, plugin } = await createContext();
+        repo.write("note.md", "changed\n");
+        const patch = await repo.git.diff(["--", "note.md"]);
+        await manager.applyPatch(patch);
+        expect(await repo.show(":note.md")).toBe("changed");
+        expect(
+            await plugin.fileSystem.exists(
+                ".obsidian/plugins/obsidian-git/patch"
+            )
+        ).toBe(false);
+    });
+
+    it("removes the temporary patch after Git rejects it", async () => {
+        const { manager, plugin } = await createContext();
+        await expect(manager.applyPatch("invalid patch")).rejects.toThrow();
+        expect(
+            await plugin.fileSystem.exists(
+                ".obsidian/plugins/obsidian-git/patch"
+            )
+        ).toBe(false);
+    });
+
+    it("finds a submodule outside the vault using repository-relative paths", async () => {
+        const { repo, manager } = await createContext();
+        await simpleGit({
+            baseDir: repo.repoPath,
+            unsafe: { allowUnsafeProtocolOverride: true },
+        }).raw([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            repo.remotePath,
+            "submodules/example",
+        ]);
+        await expect(
+            manager.getSubmoduleOfFile("submodules/example/note.md")
+        ).resolves.toEqual({
+            submodule: path.join(repo.repoPath, "submodules/example"),
+            relativeFilepath: "note.md",
+        });
+        await expect(
+            manager.isTracked("submodules/example/note.md")
+        ).resolves.toBe(true);
+    });
+});
+
 describe("SimpleGit.commit", () => {
     it("returns the change count and triggers a head-change event", async () => {
         const { repo, plugin, manager } = withCleanup(
@@ -172,6 +369,30 @@ describe("SimpleGit.commit", () => {
         expect(await repo.show("HEAD:note.md")).toBe("base");
         expect(await repo.statusPorcelain()).toBe("M note.md");
     });
+
+    it("stages many eligible files with Git exclusion pathspecs", async () => {
+        const { repo, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+        for (let i = 0; i < 105; i++) {
+            repo.write(`batch/file-${i}.md`, "content\n");
+        }
+        const add = vi.spyOn(manager.git, "add");
+
+        const changes = await manager.commitAll({
+            message: "batch commit",
+            selection: { mode: "exclude", globs: ["**/*.tmp"] },
+        });
+
+        expect(changes).toBe(105);
+        expect(add).toHaveBeenCalledExactlyOnceWith([
+            "-A",
+            "--",
+            ".",
+            ":(exclude,glob)**/*.tmp",
+        ]);
+        expect(await repo.show("HEAD:batch/file-104.md")).toBe("content");
+    });
 });
 
 describe("SimpleGit vault scope", () => {
@@ -196,6 +417,144 @@ describe("SimpleGit vault scope", () => {
             "note.md",
         ]);
         expect(status.stagedOutsideVault).toBe(0);
+    });
+
+    it("interprets auto commit globs relative to the repository", async () => {
+        const repo = withCleanup(await createRepoWithOrigin());
+        const vaultPath = await addVaultDirectory(repo);
+        repo.write("docs/vault.md", "vault changed\n");
+        repo.write("note.md", "outside changed\n");
+        const plugin = createFakePlugin();
+        plugin.settings.limitToVault = false;
+        const manager = createManager(
+            repo.repoPath,
+            repo.git,
+            plugin,
+            vaultPath
+        );
+        const add = vi.spyOn(manager.git, "add");
+
+        const changes = await manager.commitAll({
+            message: "outside included",
+            selection: { mode: "include", globs: ["note.md"] },
+        });
+
+        expect(changes).toBe(1);
+        expect(add).toHaveBeenCalledExactlyOnceWith([
+            "-A",
+            "--",
+            ":(glob)note.md",
+        ]);
+        expect(await repo.show("HEAD:note.md")).toBe("outside changed");
+        expect(await repo.show("HEAD:docs/vault.md")).toBe("vault base");
+    });
+
+    it("lets include globs override the vault scope", async () => {
+        const repo = withCleanup(await createRepoWithOrigin());
+        const vaultPath = await addVaultDirectory(repo);
+        repo.write("docs/vault.md", "vault changed\n");
+        repo.write("note.md", "outside changed\n");
+        const plugin = createFakePlugin();
+        plugin.settings.limitToVault = true;
+        const manager = createManager(
+            repo.repoPath,
+            repo.git,
+            plugin,
+            vaultPath
+        );
+        const selection = { mode: "include" as const, globs: ["**/*.md"] };
+        const selected = await manager.selectAutoCommitFiles(
+            await manager.status(),
+            selection
+        );
+        const add = vi.spyOn(manager.git, "add");
+
+        expect(selected.files.map((file) => file.path).sort()).toEqual([
+            "docs/vault.md",
+            "note.md",
+        ]);
+
+        const changes = await manager.commitAll({
+            message: "repository included",
+            selection,
+        });
+
+        expect(changes).toBe(2);
+        expect(add).toHaveBeenCalledExactlyOnceWith([
+            "-A",
+            "--",
+            ":(glob)**/*.md",
+        ]);
+        expect(await repo.show("HEAD:docs/vault.md")).toBe("vault changed");
+        expect(await repo.show("HEAD:note.md")).toBe("outside changed");
+    });
+
+    it("lets exclude globs override the vault scope", async () => {
+        const repo = withCleanup(await createRepoWithOrigin());
+        const vaultPath = await addVaultDirectory(repo);
+        repo.write("docs/vault.md", "vault changed\n");
+        repo.write("note.md", "outside changed\n");
+        const plugin = createFakePlugin();
+        plugin.settings.limitToVault = true;
+        const manager = createManager(
+            repo.repoPath,
+            repo.git,
+            plugin,
+            vaultPath
+        );
+        const selection = { mode: "exclude" as const, globs: ["docs/**"] };
+        const selected = await manager.selectAutoCommitFiles(
+            await manager.status(),
+            selection
+        );
+
+        expect(selected.files.map((file) => file.path)).toEqual(["note.md"]);
+
+        const changes = await manager.commitAll({
+            message: "repository except vault",
+            selection,
+        });
+
+        expect(changes).toBe(1);
+        expect(await repo.show("HEAD:docs/vault.md")).toBe("vault base");
+        expect(await repo.show("HEAD:note.md")).toBe("outside changed");
+    });
+
+    it("applies repository-wide include rules in an automatic commit", async () => {
+        const repo = withCleanup(await createRepoWithOrigin());
+        const vaultPath = await addVaultDirectory(repo);
+        repo.write("docs/vault.md", "vault changed\n");
+        repo.write("note.md", "outside changed\n");
+        const plugin = createFakePlugin();
+        plugin.settings.limitToVault = true;
+        plugin.settings.autoCommitGlobMode = "include";
+        plugin.settings.autoCommitGlobs = "note.md";
+        const manager = createManager(
+            repo.repoPath,
+            repo.git,
+            plugin,
+            vaultPath
+        );
+        plugin.gitManager = manager;
+        plugin.updateCachedStatus = vi.fn(() => manager.status());
+        plugin.isAllInitialized = vi.fn().mockResolvedValue(true);
+        plugin.tools = {
+            hasTooBigFiles: vi.fn().mockResolvedValue(false),
+        } as unknown as typeof plugin.tools;
+        plugin.displayMessage = vi.fn();
+
+        const result = await new GitActions(plugin).commit({
+            fromAuto: true,
+            mode: "all",
+            commitMessage: "outside included",
+        });
+
+        expect(result).toEqual({
+            status: "success",
+            value: { status: "committed", files: 1 },
+        });
+        expect(await repo.show("HEAD:note.md")).toBe("outside changed");
+        expect(await repo.show("HEAD:docs/vault.md")).toBe("vault base");
     });
 
     it("limits status data while counting staged files outside the vault", async () => {
@@ -375,7 +734,12 @@ describe("SimpleGit.pull", () => {
         const changes = await manager.pull();
 
         expect(changes).toEqual({ status: "up-to-date" });
-        expect(plugin.app.workspace.trigger).not.toHaveBeenCalled();
+        expect(plugin.app.workspace.trigger).toHaveBeenCalledWith(
+            "obsidian-git:refs-changed"
+        );
+        expect(plugin.app.workspace.trigger).not.toHaveBeenCalledWith(
+            "obsidian-git:head-change"
+        );
         expect(plugin.setPluginState.mock.calls).toEqual([
             [{ operation: GitOperation.pull }],
             [{ operation: GitOperation.idle }],
@@ -418,6 +782,57 @@ describe("SimpleGit.pull", () => {
         expect(plugin.setPluginState).toHaveBeenLastCalledWith({
             operation: GitOperation.idle,
         });
+    });
+
+    it("does not commit conflict markers in the automatic run after a rebase stopped", async () => {
+        const { repo, plugin, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+        await createPullConflict(repo);
+        plugin.settings.syncMethod = "rebase";
+        plugin.settings.rebaseAutoStash = "enabled";
+        plugin.settings.mergeStrategy = "none";
+        plugin.settings.pullBeforePush = true;
+        plugin.settings.autoCommitGlobMode = "exclude";
+        plugin.settings.autoCommitGlobs = "";
+        plugin.settings.autoCommitMessage = "vault backup";
+        plugin.updateCachedStatus = vi.fn(async () => {
+            const status = await manager.status();
+            plugin.state.mergeInProgress = await manager.isMergeInProgress();
+            plugin.state.rebaseInProgress = await manager.isRebaseInProgress();
+            return status;
+        });
+        plugin.isAllInitialized = vi.fn().mockResolvedValue(true);
+        plugin.tools = {
+            hasTooBigFiles: vi.fn().mockResolvedValue(false),
+        } as unknown as typeof plugin.tools;
+        plugin.displayMessage = vi.fn();
+        plugin.handleConflict = vi.fn();
+        const actions = new GitActions(plugin);
+
+        // The first run pulls with a rebase, which stops on the conflict.
+        expect(await actions.commitAndSync({ fromAutoBackup: true })).toEqual({
+            status: "failed",
+        });
+        expect(plugin.handleConflict).toHaveBeenCalledWith(["note.md"]);
+        expect(await manager.isRebaseInProgress()).toBe(true);
+        const headBefore = await repo.head();
+
+        // Another file changes before the next run.
+        repo.write("other.md", "unrelated\n");
+        const result = await actions.commitAndSync({ fromAutoBackup: true });
+
+        expect(result).toEqual({
+            status: "success",
+            value: {
+                status: "skipped",
+                reason: "commit-skipped",
+                commit: { status: "skipped", reason: "rebase-in-progress" },
+            },
+        });
+        expect(await repo.head()).toBe(headBefore);
+        expect(await repo.show("HEAD:note.md")).not.toContain("<<<<<<<");
+        expect(await repo.statusPorcelain()).toBe("UU note.md\n?? other.md");
     });
 
     it("autostashes local changes when rebasing with autostash enabled", async () => {
@@ -598,6 +1013,33 @@ describe("SimpleGit.pull", () => {
 });
 
 describe("SimpleGit.push", () => {
+    it("notifies history after push updates remote refs without changing HEAD", async () => {
+        const { repo, plugin, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+        await repo.appendAndCommit("note.md", "local\n", "local commit");
+        const head = await repo.head();
+        const before = await manager.log(undefined, false, 50);
+        expect(before[0]!.refs).not.toContain("origin/main");
+
+        const snapshots: ReturnType<typeof manager.log>[] = [];
+        plugin.app.workspace.trigger.mockImplementation((event) => {
+            if (event === "obsidian-git:refs-changed") {
+                snapshots.push(manager.log(undefined, false, 50));
+            }
+        });
+        await manager.push();
+
+        expect(snapshots).toHaveLength(1);
+        const refreshed = await snapshots[0]!;
+        expect(refreshed[0]!.refs).toContain("origin/main");
+        expect(await repo.head()).toBe(head);
+        expect(await repo.unpushedCount()).toBe(0);
+        expect(plugin.app.workspace.trigger).not.toHaveBeenCalledWith(
+            "obsidian-git:head-change"
+        );
+    });
+
     it("pushes local commits and returns the changed file count", async () => {
         const { repo, plugin, manager } = withCleanup(
             await createSimpleGitTestContext()
@@ -732,6 +1174,65 @@ describe("SimpleGit.branchInfo", () => {
         });
     });
 
+    it("parses the upstream from tab-delimited branch output", async () => {
+        const raw = vi.fn((args: string[]) => {
+            if (args[0] === "symbolic-ref") {
+                return Promise.resolve("main\n");
+            }
+            return Promise.resolve(
+                [
+                    "refs/heads/feature\torigin/feature",
+                    "refs/heads/main\torigin/main",
+                    "",
+                ].join("\n")
+            );
+        });
+        const { manager } = withCleanup(
+            await createSimpleGitTestContext({
+                gitClient: { raw } as unknown as SimpleGitClient,
+            })
+        );
+
+        await expect(manager.branchInfo()).resolves.toEqual({
+            current: "main",
+            tracking: "origin/main",
+            branches: ["feature", "main"],
+        });
+        expect(raw).toHaveBeenCalledWith([
+            "branch",
+            "--list",
+            "--no-color",
+            "--format=%(refname)%09%(upstream:short)",
+        ]);
+    });
+
+    it("keeps the branch order from branch.sort", async () => {
+        const { repo, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+        await repo.raw(["branch", "feature"]);
+        await repo.git.addConfig("branch.sort", "-refname");
+
+        expect((await manager.branchInfo()).branches).toEqual([
+            "main",
+            "feature",
+        ]);
+    });
+
+    it("returns the upstream after setting it for a non-default branch", async () => {
+        const { repo, manager } = withCleanup(
+            await createSimpleGitTestContext()
+        );
+        await repo.git.checkoutLocalBranch("feature");
+        await repo.raw(["branch", "--set-upstream-to=origin/main", "feature"]);
+
+        expect(await manager.branchInfo()).toEqual({
+            current: "feature",
+            tracking: "origin/main",
+            branches: ["feature", "main"],
+        });
+    });
+
     it("returns no upstream for a branch without one", async () => {
         const { repo, manager } = withCleanup(
             await createSimpleGitTestContext()
@@ -782,6 +1283,9 @@ describe("SimpleGit.fetch", () => {
 
         await manager.fetch();
 
+        expect(plugin.app.workspace.trigger).toHaveBeenCalledWith(
+            "obsidian-git:refs-changed"
+        );
         expect(statusBar.displayProgress).not.toHaveBeenCalled();
         expect(statusBar.clearProgress).toHaveBeenCalledWith(false);
         expect(plugin.setPluginState.mock.calls).toEqual([

@@ -1,4 +1,5 @@
 import type { LineAuthorSettings } from "src/editor/lineAuthor/model";
+import type { AutoCommitGlobMode } from "./autoCommitGlobs";
 import type {
     Editor,
     EventRef,
@@ -9,6 +10,9 @@ import type {
 } from "obsidian";
 
 export type CommitMode = "smart" | "staged" | "all";
+
+export type ConflictResolutionMode =
+    "both" | "live-preview" | "source" | "disabled";
 
 export interface ObsidianGitSettings {
     commitMessage: string;
@@ -22,7 +26,12 @@ export interface ObsidianGitSettings {
     autoPushInterval: number;
     autoPullInterval: number;
     autoPullOnBoot: boolean;
-    autoCommitOnlyStaged: boolean;
+    /** Seconds without Git output before a desktop Git command is aborted. 0 disables the timeout. */
+    gitTimeout: number;
+    /** How repository-relative globs select files for automatic staging. */
+    autoCommitGlobMode: AutoCommitGlobMode;
+    /** Repository-relative Git globs, one per line. Manual commits are unaffected. */
+    autoCommitGlobs: string;
     syncMethod: SyncMethod;
     rebaseAutoStash: RebaseAutoStash;
     mergeStrategy: MergeStrategy;
@@ -64,6 +73,8 @@ export interface ObsidianGitSettings {
      * @deprecated Using `localstorage` instead
      */
     username?: string;
+    /** ID of the mobile Git server password in Obsidian Secret Storage. */
+    gitServerPasswordSecret: string;
     differentIntervalCommitAndPush: boolean;
     changedFilesInStatusBar: boolean;
     /**
@@ -81,6 +92,7 @@ export interface ObsidianGitSettings {
     showedMobileNotice: boolean;
     refreshSourceControlTimer: number;
     showBranchStatusBar: boolean;
+    conflictResolutionMode: ConflictResolutionMode;
     lineAuthor: LineAuthorSettings;
     setLastSaveToLastCommit: boolean;
     gitDir: string;
@@ -109,10 +121,16 @@ export interface ObsidianGitSettings {
  */
 export function mergeSettingsByPriority(
     low: Omit<ObsidianGitSettings, "autoCommitMessage">,
-    high: ObsidianGitSettings
+    high: ObsidianGitSettings & { autoCommitOnlyStaged?: boolean }
 ): ObsidianGitSettings {
+    const { autoCommitOnlyStaged, ...storedSettings } = high;
     const lineAuthor = Object.assign({}, low.lineAuthor, high.lineAuthor);
-    return Object.assign({}, low, high, { lineAuthor });
+    const settings = Object.assign({}, low, storedSettings, { lineAuthor });
+    if (autoCommitOnlyStaged) {
+        settings.autoCommitGlobMode = "include";
+        settings.autoCommitGlobs = "";
+    }
+    return settings;
 }
 
 export type SyncMethod = "rebase" | "merge" | "reset";
@@ -356,7 +374,8 @@ export type CommitResult =
       }
     | {
           status: "skipped";
-          reason: "merge-in-progress" | "files-too-large";
+          reason:
+              "merge-in-progress" | "rebase-in-progress" | "files-too-large";
       }
     | NotReadyResult;
 
@@ -378,6 +397,7 @@ export type CommitAndSyncResult =
 export interface PluginState {
     offlineMode: boolean;
     mergeInProgress: boolean;
+    rebaseInProgress: boolean;
     operation: GitOperation;
 }
 
@@ -608,6 +628,16 @@ declare module "obsidian" {
             ctx?: unknown
         ): EventRef;
         /**
+         * Emitted after repository references may have changed, including
+         * remote-tracking refs and branch switches that leave the HEAD commit unchanged.
+         * Successful operations may emit this even when refs did not move.
+         */
+        on(
+            name: "obsidian-git:refs-changed",
+            callback: () => void,
+            ctx?: unknown
+        ): EventRef;
+        /**
          * Emitted when a new cached status is available.
          */
         on(
@@ -639,6 +669,7 @@ declare module "obsidian" {
         trigger(name: "obsidian-git:refresh"): void;
         trigger(name: "obsidian-git:loading-status"): void;
         trigger(name: "obsidian-git:head-change"): void;
+        trigger(name: "obsidian-git:refs-changed"): void;
         trigger(name: "obsidian-git:status-changed", status: Status): void;
         trigger(name: "obsidian-git:repository-state-changed"): void;
         trigger(

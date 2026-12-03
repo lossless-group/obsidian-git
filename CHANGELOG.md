@@ -2,6 +2,57 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [2.44.0](https://github.com/Vinzent03/obsidian-git/compare/2.43.0...2.44.0) (2026-11-23)
+
+### Features
+
+* allow multiline commit messages in the custom message modal ([#1239](https://github.com/Vinzent03/obsidian-git/issues/1239)) ([d68c581](https://github.com/Vinzent03/obsidian-git/commit/d68c58198ffe32b2e5fb90c88c561c3aa065dac4))
+
+### Bug Fixes
+
+* **desktop:** set timeout for git operations ([94a1193](https://github.com/Vinzent03/obsidian-git/commit/94a1193e17de08acf24f7f5f983721c460308583)), closes [#840](https://github.com/Vinzent03/obsidian-git/issues/840)
+* **git:** read branch upstream with a tab separator ([#1232](https://github.com/Vinzent03/obsidian-git/issues/1232)) ([48c8d7c](https://github.com/Vinzent03/obsidian-git/commit/48c8d7cb4d4a4a4e824a5d5900c865b2bbfaec27)), closes [#1231](https://github.com/Vinzent03/obsidian-git/issues/1231)
+* prevent usage of obsidian file adapter outside vault ([9f8670c](https://github.com/Vinzent03/obsidian-git/commit/9f8670cf5740cceefcd48c2099abcaf1d03d65a0)), closes [#1242](https://github.com/Vinzent03/obsidian-git/issues/1242)
+* resolve detected repository root when deleting repository ([017d6f4](https://github.com/Vinzent03/obsidian-git/commit/017d6f41b3b14791400b3d1c538f417149c52142))
+* skip automatic commits while a rebase is in progress ([#1251](https://github.com/Vinzent03/obsidian-git/issues/1251)) ([3fd6852](https://github.com/Vinzent03/obsidian-git/commit/3fd6852f67c46f2ce8354c5d5b1197f7452f71da))
+
+### Performance Improvements
+
+* **mobile:** reduce native fs calls ([#1247](https://github.com/Vinzent03/obsidian-git/issues/1247)) ([c11fe1f](https://github.com/Vinzent03/obsidian-git/commit/c11fe1ff7b58a1ee49fbd6176d20dd3cc74cd95e))
+* reuse native index stat during isomorphic-git operations ([#1237](https://github.com/Vinzent03/obsidian-git/issues/1237)) ([def8df5](https://github.com/Vinzent03/obsidian-git/commit/def8df5061e8f6748e82bea9d92629679a8d9a09))
+
+## [2.43.0](https://github.com/Vinzent03/obsidian-git/compare/2.42.0...2.43.0) (2026-11-05)
+
+### Features
+
+* configure in which editor modes conflict resolution appears ([9f31f69](https://github.com/Vinzent03/obsidian-git/commit/9f31f695f697faac1428719a0c4f35fc613b13e9)), closes [#1228](https://github.com/Vinzent03/obsidian-git/issues/1228)
+
+### Bug Fixes
+
+* display refs changes in history view ([3a56818](https://github.com/Vinzent03/obsidian-git/commit/3a568189940b89c754243e355bc63c6f2ee4e224)), closes [#1229](https://github.com/Vinzent03/obsidian-git/issues/1229)
+* patch diff3 package for undefined variable ([3587186](https://github.com/Vinzent03/obsidian-git/commit/35871869e6a6f3005c0970f6d174b04dcfef4555)), closes [#1177](https://github.com/Vinzent03/obsidian-git/issues/1177)
+
+### Performance Improvements
+
+* avoid duplicate packfile loads in mobile history ([#1221](https://github.com/Vinzent03/obsidian-git/issues/1221)) ([ab5395f](https://github.com/Vinzent03/obsidian-git/commit/ab5395f141f5ad67b2d75512d61c94788d8869e4))
+
+## [2.42.0](https://github.com/Vinzent03/obsidian-git/compare/2.41.1...2.42.0) (2026-10-18)
+
+### Features
+
+* **desktop:** use local socket for askpass ([7ec4d51](https://github.com/Vinzent03/obsidian-git/commit/7ec4d51f5400535d11118dff712406e2d3f2a772))
+* exclude/include paths from automatic commits ([#1196](https://github.com/Vinzent03/obsidian-git/issues/1196)) ([a0e0503](https://github.com/Vinzent03/obsidian-git/commit/a0e050381669a03d796b7bf10324980c3ef8e3d3))
+* **mobile:** migrate to Obsidian secrets for git server password ([ee49866](https://github.com/Vinzent03/obsidian-git/commit/ee498661f6062550a6f2c6110b169e38d8cd334d))
+
+### Bug Fixes
+
+* keep auto commit debouncer across runs ([#1195](https://github.com/Vinzent03/obsidian-git/issues/1195)) ([fd31c50](https://github.com/Vinzent03/obsidian-git/commit/fd31c502283003ea6ca74f9c7b53430a71151978)), closes [#1024](https://github.com/Vinzent03/obsidian-git/issues/1024)
+* **mobile:** display better error message for rejected push ([4792a7e](https://github.com/Vinzent03/obsidian-git/commit/4792a7e0b27e5392441e2f5b9e6a8bae85a370c4))
+* **mobile:** keep isomorphic-git index stat cache effective ([#1192](https://github.com/Vinzent03/obsidian-git/issues/1192)) ([3a692e1](https://github.com/Vinzent03/obsidian-git/commit/3a692e1227de141d2bc0e87a303abc31d43e45c2))
+* **mobile:** keep pull ref unchanged until checkout succeeds ([af0a934](https://github.com/Vinzent03/obsidian-git/commit/af0a934c24d5b57bb0996c917a2d77849ac7136d)), closes [#1191](https://github.com/Vinzent03/obsidian-git/issues/1191), references [#593](https://github.com/Vinzent03/obsidian-git/issues/593) [#558](https://github.com/Vinzent03/obsidian-git/issues/558)
+* reflect history view settings in loaded views ([2a1f82c](https://github.com/Vinzent03/obsidian-git/commit/2a1f82c83d355ccb80e012879fe6e7488e7e01be))
+* show full commit message in history view tooltip ([4053dd2](https://github.com/Vinzent03/obsidian-git/commit/4053dd2b686a9647e2050e7d8109d6e4318849f6))
+
 ## [2.41.1](https://github.com/Vinzent03/obsidian-git/compare/2.41.0...2.41.1) (2026-10-02)
 
 ## [2.41.0](https://github.com/Vinzent03/obsidian-git/compare/2.40.0...2.41.0) (2026-10-01)

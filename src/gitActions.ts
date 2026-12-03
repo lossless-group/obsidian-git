@@ -25,7 +25,6 @@ import type {
     RemoveRemoteResult,
     SetUpstreamResult,
     SwitchBranchResult,
-    UnstagedFile,
     FileStateMutationResult,
 } from "./types";
 import { GitConflictError } from "./types";
@@ -40,6 +39,10 @@ import {
 } from "./utils";
 import { DiscardModal } from "./ui/modals/discardModal";
 import { runGitAction, type GitActionResult } from "./gitAction";
+import {
+    parseAutoCommitGlobs,
+    type AutoCommitGlobSelection,
+} from "./autoCommitGlobs";
 
 import type ObsidianGit from "./main";
 
@@ -75,7 +78,7 @@ export class GitActions {
                 isFolder,
                 gitRelativePath,
             });
-            await this.plugin.app.vault.adapter.append(
+            await this.plugin.fileSystem.append(
                 this.plugin.gitManager.getRelativeVaultPath(".gitignore"),
                 "\n" + gitignoreRule
             );
@@ -109,14 +112,9 @@ export class GitActions {
         const actionResult = await runGitAction<DeleteRepositoryResult>(
             this.plugin,
             async () => {
-                const repositoryPath = this.plugin.settings.basePath
-                    ? `${this.plugin.settings.basePath}/.git`
-                    : ".git";
-                if (
-                    !(await this.plugin.app.vault.adapter.exists(
-                        repositoryPath
-                    ))
-                ) {
+                const repositoryPath =
+                    this.plugin.gitManager.getRelativeVaultPath(".git");
+                if (!(await this.plugin.fileSystem.exists(repositoryPath))) {
                     return { status: "not-found" };
                 }
 
@@ -131,7 +129,7 @@ export class GitActions {
                     return { status: "cancelled" };
                 }
 
-                await this.plugin.app.vault.adapter.rmdir(repositoryPath, true);
+                await this.plugin.fileSystem.rmdir(repositoryPath, true);
                 return { status: "deleted" };
             }
         );
@@ -221,7 +219,7 @@ export class GitActions {
                 if (!shouldDelete) {
                     return { status: "cancelled", reason: "safety-declined" };
                 }
-                await this.plugin.app.vault.adapter.rmdir(
+                await this.plugin.fileSystem.rmdir(
                     this.plugin.app.vault.configDir,
                     true
                 );
@@ -467,7 +465,8 @@ export class GitActions {
 
         // Prevent trying to push every time. Only if unpushed commits are present
         if (await this.plugin.gitManager.canPush()) {
-            const pushResult = await this.performPush();
+            // A conflicting pull throws before this point, so skip the status refresh.
+            const pushResult = await this.performPush({ refreshStatus: false });
             this.reportPushResult(pushResult);
             switch (pushResult.status) {
                 case "pushed":
@@ -510,39 +509,26 @@ export class GitActions {
         commitMessage,
         amend = false,
     }: CommitOptions): Promise<CommitResult> {
-        let stagedFiles: { vaultPath: string; path: string }[];
-        let unstagedFiles: (UnstagedFile & { vaultPath: string })[] = [];
-        let resolvedMode: Exclude<CommitMode, "smart"> | "nothing";
-
         const status = await this.plugin.updateCachedStatus();
         const mergeInProgress = this.plugin.state.mergeInProgress;
-        if (this.plugin.gitManager instanceof SimpleGit) {
-            stagedFiles = status.staged;
-
-            // This typecast is only needed to hide the fact that `type` is missing, but that is only needed for isomorphic-git
-            unstagedFiles = status.changed as unknown as (UnstagedFile & {
-                vaultPath: string;
-            })[];
-            resolvedMode = this.resolveCommitMode(
+        const autoGlobs = fromAuto
+            ? parseAutoCommitGlobs(this.plugin.settings.autoCommitGlobs)
+            : [];
+        if (
+            fromAuto &&
+            this.plugin.settings.autoCommitGlobMode === "include" &&
+            autoGlobs.length === 0
+        ) {
+            mode = "staged";
+        }
+        // Reuse the fresh status instead of walking the working tree again.
+        const stagedFiles = status.staged;
+        let unstagedFiles = status.changed;
+        let resolvedMode: Exclude<CommitMode, "smart"> | "nothing" =
+            this.resolveCommitMode(
                 mode,
                 stagedFiles.length + status.stagedOutsideVault
             );
-        } else {
-            // isomorphic-git section
-
-            const gitManager = this.plugin.gitManager as IsomorphicGit;
-            stagedFiles = await gitManager.getStagedFiles();
-            resolvedMode = this.resolveCommitMode(mode, stagedFiles.length);
-            if (resolvedMode === "all") {
-                const res = await gitManager.getUnstagedFiles();
-                unstagedFiles = res.map(({ path, type }) => ({
-                    vaultPath:
-                        this.plugin.gitManager.getRelativeVaultPath(path),
-                    path,
-                    type,
-                }));
-            }
-        }
 
         if (fromAuto && mergeInProgress) {
             if (status.conflicted.length + status.conflictedOutsideVault > 0) {
@@ -554,6 +540,12 @@ export class GitActions {
                 );
             }
             return { status: "skipped", reason: "merge-in-progress" };
+        }
+
+        // A stopped rebase leaves no MERGE_HEAD. Staging and committing now
+        // would record conflict markers on the detached HEAD of the rebase.
+        if (fromAuto && this.plugin.state.rebaseInProgress) {
+            return { status: "skipped", reason: "rebase-in-progress" };
         }
 
         if (resolvedMode === "nothing" && mergeInProgress && mode === "smart") {
@@ -568,6 +560,23 @@ export class GitActions {
         }
 
         const onlyStaged = resolvedMode === "staged";
+
+        // The selection controls automatic staging, not files already staged.
+        let selection: AutoCommitGlobSelection | undefined =
+            fromAuto && !onlyStaged
+                ? {
+                      mode: this.plugin.settings.autoCommitGlobMode,
+                      globs: autoGlobs,
+                  }
+                : undefined;
+        if (selection) {
+            const selected = await this.plugin.gitManager.selectAutoCommitFiles(
+                status,
+                selection
+            );
+            unstagedFiles = selected.files;
+            selection = selected.selection;
+        }
 
         if (
             await this.plugin.tools.hasTooBigFiles(
@@ -642,6 +651,7 @@ export class GitActions {
                     message: cmtMessage,
                     status,
                     unstagedFiles,
+                    selection,
                     amend,
                 });
             }
@@ -747,6 +757,11 @@ export class GitActions {
                             "Did not commit automatically because a merge is in progress. Commit it manually."
                         );
                         return;
+                    case "rebase-in-progress":
+                        this.plugin.displayError(
+                            "Did not commit automatically because a rebase is in progress. Finish it with `git rebase --continue` or cancel it with `git rebase --abort`."
+                        );
+                        return;
                     case "not-ready":
                     case "files-too-large":
                         return;
@@ -765,21 +780,26 @@ export class GitActions {
         return actionResult;
     }
 
-    private async performPush(): Promise<PushResult> {
+    private async performPush({
+        refreshStatus = true,
+    }: { refreshStatus?: boolean } = {}): Promise<PushResult> {
         if (!(await this.isPushRemoteSet())) {
             return { status: "skipped", reason: "no-upstream" };
         }
-        // Refresh because of pull
-        const status = await this.plugin.updateCachedStatus();
-        const conflictCount =
-            status.conflicted.length + status.conflictedOutsideVault;
-        if (conflictCount > 0) {
-            return {
-                status: "blocked",
-                reason: "conflicts",
-                files: conflictCount,
-            };
-        } else if (this.plugin.state.mergeInProgress) {
+        if (refreshStatus) {
+            // Refresh because of pull
+            const status = await this.plugin.updateCachedStatus();
+            const conflictCount =
+                status.conflicted.length + status.conflictedOutsideVault;
+            if (conflictCount > 0) {
+                return {
+                    status: "blocked",
+                    reason: "conflicts",
+                    files: conflictCount,
+                };
+            }
+        }
+        if (this.plugin.state.mergeInProgress) {
             return { status: "blocked", reason: "merge-in-progress" };
         }
         // Squash local unpushed commits into one before pushing, so frequent
@@ -1256,16 +1276,7 @@ export class GitActions {
                 }
 
                 if (selection === "delete") {
-                    const tFile = this.plugin.app.vault.getAbstractFileByPath(
-                        file.vaultPath
-                    );
-                    if (tFile) {
-                        await this.plugin.app.fileManager.trashFile(tFile);
-                    } else {
-                        await this.plugin.app.vault.adapter.remove(
-                            file.vaultPath
-                        );
-                    }
+                    await this.plugin.fileSystem.trash(file.vaultPath);
                 } else {
                     await this.plugin.gitManager.discard(file.path);
                 }
@@ -1318,23 +1329,7 @@ export class GitActions {
                     for (const file of untrackedPaths) {
                         const vaultPath =
                             this.plugin.gitManager.getRelativeVaultPath(file);
-                        const tFile =
-                            this.plugin.app.vault.getAbstractFileByPath(
-                                vaultPath
-                            );
-
-                        if (tFile) {
-                            await this.plugin.app.fileManager.trashFile(tFile);
-                        } else if (file.endsWith("/")) {
-                            await this.plugin.app.vault.adapter.rmdir(
-                                vaultPath,
-                                true
-                            );
-                        } else {
-                            await this.plugin.app.vault.adapter.remove(
-                                vaultPath
-                            );
-                        }
+                        await this.plugin.fileSystem.trash(vaultPath);
                     }
                 }
                 this.plugin.app.workspace.trigger("obsidian-git:refresh");

@@ -6,6 +6,7 @@ import type {
     GitHttpResponse,
     GitProgressEvent,
     HttpClient,
+    MergeDriverParams,
     StatusRow,
     Walker,
     WalkerEntry,
@@ -27,6 +28,11 @@ import type {
 } from "../types";
 import { GitConflictError, GitOperation, type DiffFile } from "../types";
 import { GeneralModal } from "../ui/modals/generalModal";
+import {
+    createAutoCommitPathSelector,
+    type AutoCommitGlobSelection,
+    type AutoCommitSelectedFiles,
+} from "../autoCommitGlobs";
 import { splitRemoteBranch, worthWalking } from "../utils";
 import { GitManager } from "./gitManager";
 import { MyAdapter } from "./myAdapter";
@@ -85,8 +91,7 @@ export class IsomorphicGit extends GitManager {
                 return {
                     username:
                         this.plugin.localStorage.getUsername() ?? undefined,
-                    password:
-                        this.plugin.localStorage.getPassword() ?? undefined,
+                    password: this.plugin.gitServerPassword.get() ?? undefined,
                 };
             },
             onAuthFailure: async () => {
@@ -104,7 +109,7 @@ export class IsomorphicGit extends GitManager {
                     }).openAndGetResult();
                     if (password) {
                         this.plugin.localStorage.setUsername(username);
-                        this.plugin.localStorage.setPassword(password);
+                        await this.plugin.gitServerPassword.set(password);
                         return {
                             username,
                             password,
@@ -246,16 +251,29 @@ export class IsomorphicGit extends GitManager {
         message,
         status,
         unstagedFiles,
+        selection,
         amend,
     }: {
         message: string;
         status?: Status;
-        unstagedFiles?: UnstagedFile[];
+        unstagedFiles?: FileStatusResult[];
+        selection?: AutoCommitGlobSelection;
         amend?: boolean;
     }): Promise<number> {
         await this.checkAuthorInfo();
-        await this.stageAll({ status, unstagedFiles });
+        await this.stageAll({ status, unstagedFiles, selection });
         return this.commit({ message, amend });
+    }
+
+    selectAutoCommitFiles(
+        status: Status,
+        selection: AutoCommitGlobSelection
+    ): Promise<AutoCommitSelectedFiles> {
+        const isSelected = createAutoCommitPathSelector(selection);
+        return Promise.resolve({
+            files: status.changed.filter((file) => isSelected(file.path)),
+            selection,
+        });
     }
 
     async commit({
@@ -287,6 +305,7 @@ export class IsomorphicGit extends GitManager {
                 const committedFiles = await this.getCommittedFilesCount(oid);
                 await this.clearMergeState();
                 this.plugin.setPluginState({ mergeInProgress: false });
+                this.app.workspace.trigger("obsidian-git:refs-changed");
                 return committedFiles;
             } catch (error) {
                 if (error instanceof Errors.UnmergedPathsError) {
@@ -320,28 +339,26 @@ export class IsomorphicGit extends GitManager {
         dir,
         status,
         unstagedFiles,
+        selection,
     }: {
         dir?: string;
         status?: Status;
-        unstagedFiles?: UnstagedFile[];
+        unstagedFiles?: FileStatusResult[];
+        selection?: AutoCommitGlobSelection;
     }): Promise<void> {
-        if (status) {
-            await this.stageFiles(
-                status.changed.map((file) => ({
-                    path: file.path,
-                    deleted: file.workingDir === "D",
-                }))
-            );
-        } else {
-            const filesToStage =
-                unstagedFiles ?? (await this.getUnstagedFiles(dir ?? "."));
-            await this.stageFiles(
-                filesToStage.map(({ path, type }) => ({
-                    path,
-                    deleted: type === "D",
-                }))
-            );
-        }
+        const statusFiles = unstagedFiles ?? status?.changed;
+        const files = statusFiles
+            ? statusFiles.map((file) => ({
+                  path: file.path,
+                  deleted: file.workingDir === "D",
+              }))
+            : (await this.getUnstagedFiles(dir ?? ".")).map(
+                  ({ path, type }) => ({ path, deleted: type === "D" })
+              );
+        const isSelected = selection
+            ? createAutoCommitPathSelector(selection)
+            : () => true;
+        await this.stageFiles(files.filter((file) => isSelected(file.path)));
     }
 
     private async stageFiles(
@@ -513,80 +530,98 @@ export class IsomorphicGit extends GitManager {
 
                 await this.fetch();
 
+                const theirs = await this.resolveRef(branchInfo.tracking);
+                if (localCommit === theirs) {
+                    return { status: "up-to-date" };
+                }
+
                 await this.checkAuthorInfo();
 
-                const theirs = await this.resolveRef(branchInfo.tracking);
                 mergeState = {
                     ours: localCommit,
                     theirs,
                     message: `Merge branch '${branchInfo.tracking}' into ${branchInfo.current}`,
                 };
 
-                const mergeRes = await this.wrapFS(
-                    git.merge({
-                        ...this.getRepo(),
-                        ours: branchInfo.current,
-                        theirs: branchInfo.tracking,
-                        message: mergeState.message,
-                        abortOnConflict: false,
-                        mergeDriver:
-                            this.plugin.settings.mergeStrategy !== "none"
-                                ? ({ contents }) => {
-                                      const baseContent = contents[0]!;
-                                      const ourContent = contents[1]!;
-                                      const theirContent = contents[2]!;
-
-                                      const LINEBREAKS = /^.*(\r?\n|$)/gm;
-                                      const ours =
-                                          ourContent.match(LINEBREAKS) ?? [];
-                                      const base =
-                                          baseContent.match(LINEBREAKS) ?? [];
-                                      const theirs =
-                                          theirContent.match(LINEBREAKS) ?? [];
-                                      const result = diff3Merge(
-                                          ours,
-                                          base,
-                                          theirs
-                                      );
-                                      let mergedText = "";
-                                      for (const item of result) {
-                                          if (item.ok) {
-                                              mergedText += item.ok.join("");
-                                          }
-                                          if (item.conflict) {
-                                              mergedText +=
-                                                  this.plugin.settings
-                                                      .mergeStrategy === "ours"
-                                                      ? item.conflict.a.join("")
-                                                      : item.conflict.b.join(
-                                                            ""
-                                                        );
-                                          }
-                                      }
-                                      return { cleanMerge: true, mergedText };
-                                  }
-                                : undefined,
-                    })
-                );
-                if (!mergeRes.alreadyMerged) {
-                    await this.wrapFS(
-                        git.checkout({
-                            ...this.getRepo(),
-                            ref: branchInfo.current,
-                            remote: branchInfo.remote,
-                        })
+                const mergeOptions: Parameters<typeof git.merge>[0] = {
+                    ...this.getRepo(),
+                    ours: branchInfo.current,
+                    theirs: branchInfo.tracking,
+                    message: mergeState.message,
+                    // Keep HEAD at the old commit until checkout succeeds.
+                    noUpdateBranch: true,
+                    mergeDriver:
+                        this.plugin.settings.mergeStrategy !== "none"
+                            ? this.mergeDriver.bind(this)
+                            : undefined,
+                };
+                let mergeRes;
+                try {
+                    // This leaves the index and worktree untouched on conflict.
+                    mergeRes = await this.wrapFS(
+                        git.merge({ ...mergeOptions, abortOnConflict: true })
                     );
-                }
-                const upstreamCommit = await this.resolveRef("HEAD");
-                const changedFiles = await this.getFileChangesCount(
-                    localCommit,
-                    upstreamCommit
-                );
+                } catch (error) {
+                    if (!(error instanceof Errors.MergeConflictError)) {
+                        throw error;
+                    }
+                    // Conflict materialization writes the whole tentative tree,
+                    // so it can only run when no local work would be lost.
+                    await this.ensureCleanPullWorktree(localCommit, true);
+                    await this.ensureNoIncomingFileCollisions(
+                        await this.getFileChanges(localCommit, theirs)
+                    );
 
+                    // A `Errors.MergeConflictError` is expected here
+                    await this.wrapFS(
+                        git.merge({ ...mergeOptions, abortOnConflict: false })
+                    );
+                    // eslint-disable-next-line preserve-caught-error -- Error.cause is unavailable with the project's ES2021 target.
+                    throw new Error("Merge conflict was not reproduced.");
+                }
                 if (mergeRes.alreadyMerged) {
                     return { status: "up-to-date" };
                 }
+                if (!mergeRes.oid) {
+                    throw new Error(
+                        "Pull did not produce a commit to check out."
+                    );
+                }
 
+                const changedFiles = await this.getFileChanges(
+                    localCommit,
+                    mergeRes.oid
+                );
+                if (changedFiles.length > 0) {
+                    const filepaths = changedFiles.map((file) => file.path);
+                    await this.ensureNoIncomingFileCollisions(changedFiles);
+                    // A merge commit exists, but its result has not yet been
+                    // installed in the index or working tree.
+                    await this.ensureCleanPullWorktree(
+                        localCommit,
+                        true,
+                        filepaths
+                    );
+                    await this.wrapFS(
+                        git.checkout({
+                            ...this.getRepo(),
+                            ref: mergeRes.oid,
+                            noUpdateHead: true,
+                            force: !!mergeRes.mergeCommit,
+                            filepaths,
+                        })
+                    );
+                }
+                await this.wrapFS(
+                    git.writeRef({
+                        ...this.getRepo(),
+                        ref: `refs/heads/${branchInfo.current}`,
+                        value: mergeRes.oid,
+                        force: true,
+                    })
+                );
+
+                this.app.workspace.trigger("obsidian-git:refs-changed");
                 return {
                     status: "updated",
                     outsideVault: 0,
@@ -609,6 +644,73 @@ export class IsomorphicGit extends GitManager {
         });
     }
 
+    private mergeDriver({ contents }: MergeDriverParams): {
+        cleanMerge: boolean;
+        mergedText: string;
+    } {
+        const baseContent = contents[0]!;
+        const ourContent = contents[1]!;
+        const theirContent = contents[2]!;
+
+        const LINEBREAKS = /^.*(\r?\n|$)/gm;
+        const ours = ourContent.match(LINEBREAKS) ?? [];
+        const base = baseContent.match(LINEBREAKS) ?? [];
+        const theirs = theirContent.match(LINEBREAKS) ?? [];
+        const result = diff3Merge(ours, base, theirs);
+        let mergedText = "";
+        for (const item of result) {
+            if (item.ok) {
+                mergedText += item.ok.join("");
+            }
+            if (item.conflict) {
+                mergedText +=
+                    this.plugin.settings.mergeStrategy === "ours"
+                        ? item.conflict.a.join("")
+                        : item.conflict.b.join("");
+            }
+        }
+        return { cleanMerge: true, mergedText };
+    }
+
+    private async ensureCleanPullWorktree(
+        ref: string,
+        checkIndex = false,
+        filepaths?: string[]
+    ): Promise<void> {
+        const status = await this.wrapFS(
+            git.statusMatrix({ ...this.getRepo(), ref, filepaths })
+        );
+        const changed = status
+            .filter(
+                ([, head, workdir, stage]) =>
+                    head !== workdir || (checkIndex && head !== stage)
+            )
+            .map(([filepath]) => filepath);
+        if (changed.length > 0) {
+            throw new Error(
+                `Cannot pull with uncommitted working tree changes: ${changed.join(", ")}`
+            );
+        }
+    }
+
+    private async ensureNoIncomingFileCollisions(
+        files: WalkDifference[]
+    ): Promise<void> {
+        // Ignored untracked files may be absent from statusMatrix.
+        for (const file of files) {
+            if (
+                file.type === "A" &&
+                (await this.app.vault.adapter.exists(
+                    this.getRelativeVaultPath(file.path)
+                ))
+            ) {
+                throw new Error(
+                    `Cannot pull because an untracked file would be overwritten: ${file.path}`
+                );
+            }
+        }
+    }
+
     async push(): Promise<PushResult> {
         const progressNotice = this.showNotice("Initializing push");
         return this.withGitOperation(GitOperation.push, async () => {
@@ -625,12 +727,10 @@ export class IsomorphicGit extends GitManager {
                     this.plugin.log("No tracking branch found. Ignoring push.");
                     return { status: "skipped", reason: "no-upstream" };
                 }
-                const numChangedFiles = (
-                    await this.getFileChangesCount(
-                        currentBranch,
-                        trackingBranch
-                    )
-                ).length;
+                const numChangedFiles = await this.getFileChangesCount(
+                    currentBranch,
+                    trackingBranch
+                );
 
                 const remote = await this.getCurrentRemote();
 
@@ -648,6 +748,7 @@ export class IsomorphicGit extends GitManager {
                     })
                 );
                 progressNotice?.hide();
+                this.app.workspace.trigger("obsidian-git:refs-changed");
                 return numChangedFiles === 0
                     ? { status: "up-to-date" }
                     : { status: "pushed", files: numChangedFiles };
@@ -670,12 +771,12 @@ export class IsomorphicGit extends GitManager {
         const localCommit = await this.resolveRef(currentBranch);
         const upstreamCommit = await this.resolveRef(trackingBranch);
 
-        const changedFiles = await this.getFileChangesCount(
+        const changedFilesCount = await this.getFileChangesCount(
             localCommit,
             upstreamCommit
         );
 
-        return changedFiles.length;
+        return changedFilesCount;
     }
 
     async canPush(): Promise<boolean> {
@@ -706,9 +807,9 @@ export class IsomorphicGit extends GitManager {
     }
 
     async branchInfo(): Promise<BranchInfo & { remote: string }> {
-        const current = await git.currentBranch(this.getRepo());
+        const current = await this.wrapFS(git.currentBranch(this.getRepo()));
 
-        const branches = await git.listBranches(this.getRepo());
+        const branches = await this.wrapFS(git.listBranches(this.getRepo()));
 
         const remote =
             (current && (await this.getConfig(`branch.${current}.remote`))) ??
@@ -731,7 +832,8 @@ export class IsomorphicGit extends GitManager {
     }
 
     async getCurrentRemote(): Promise<string> {
-        const current = (await git.currentBranch(this.getRepo())) || "";
+        const current =
+            (await this.wrapFS(git.currentBranch(this.getRepo()))) || "";
 
         const remote =
             (await this.getConfig(`branch.${current}.remote`)) ?? "origin";
@@ -739,26 +841,29 @@ export class IsomorphicGit extends GitManager {
     }
 
     async checkout(branch: string, remote?: string): Promise<void> {
-        return this.withGitOperation(GitOperation.checkout, () =>
-            this.wrapFS(
+        return this.withGitOperation(GitOperation.checkout, async () => {
+            await this.wrapFS(
                 git.checkout({
                     ...this.getRepo(),
                     ref: branch,
                     force: !!remote,
                     remote,
                 })
-            )
-        );
+            );
+            this.app.workspace.trigger("obsidian-git:refs-changed");
+        });
     }
 
     async createBranch(branch: string): Promise<void> {
         await this.wrapFS(
             git.branch({ ...this.getRepo(), ref: branch, checkout: true })
         );
+        this.app.workspace.trigger("obsidian-git:refs-changed");
     }
 
     async deleteBranch(branch: string): Promise<void> {
         await this.wrapFS(git.deleteBranch({ ...this.getRepo(), ref: branch }));
+        this.app.workspace.trigger("obsidian-git:refs-changed");
     }
 
     branchIsMerged(_: string): Promise<boolean> {
@@ -831,6 +936,7 @@ export class IsomorphicGit extends GitManager {
             };
 
             await this.wrapFS(git.fetch(args));
+            this.app.workspace.trigger("obsidian-git:refs-changed");
             progressNotice?.hide();
         } catch (error) {
             progressNotice?.hide();
@@ -874,6 +980,7 @@ export class IsomorphicGit extends GitManager {
         await this.wrapFS(
             git.deleteRemote({ ...this.getRepo(), remote: remoteName })
         );
+        this.app.workspace.trigger("obsidian-git:refs-changed");
     }
 
     async getRemoteUrl(remote: string): Promise<string | undefined> {
@@ -888,45 +995,49 @@ export class IsomorphicGit extends GitManager {
         limit?: number,
         ref?: string
     ): Promise<LogEntry[]> {
+        // A packfile is read in full on mobile. Keep one cache for this request,
+        // rather than loading another copy for every commit's tree comparison.
+        const cache = {};
         const logs = await this.wrapFS(
-            git.log({ ...this.getRepo(), depth: limit, ref: ref })
+            git.log({ ...this.getRepo(), depth: limit, ref: ref, cache })
         );
 
-        return Promise.all(
-            logs.map(async (log) => {
-                const completeMessage = log.commit.message.split("\n\n");
+        const entries: LogEntry[] = [];
+        for (const log of logs) {
+            const completeMessage = log.commit.message.split("\n\n");
 
-                return {
-                    message: completeMessage[0] ?? "",
-                    author: {
-                        name: log.commit.author.name,
-                        email: log.commit.author.email,
-                    },
-                    body: completeMessage.slice(1).join("\n\n"),
-                    date: new Date(
-                        log.commit.committer.timestamp
-                    ).toDateString(),
-                    diff: {
-                        changed: 0,
-                        files: (
-                            await this.getFileChangesCount(
-                                log.commit.parent.first()!,
-                                log.oid
-                            )
-                        ).map<DiffFile>((item) => {
-                            return {
-                                path: item.path,
-                                status: item.type,
-                                vaultPath: this.getRelativeVaultPath(item.path),
-                                hash: log.oid,
-                            };
-                        }),
-                    },
-                    hash: log.oid,
-                    refs: [],
-                };
-            })
-        );
+            entries.push({
+                message: completeMessage[0] ?? "",
+                author: {
+                    name: log.commit.author.name,
+                    email: log.commit.author.email,
+                },
+                body: completeMessage.slice(1).join("\n\n"),
+                date: new Date(
+                    log.commit.committer.timestamp * 1000
+                ).toISOString(),
+                diff: {
+                    changed: 0,
+                    files: (
+                        await this.getFileChanges(
+                            log.commit.parent.first()!,
+                            log.oid,
+                            cache
+                        )
+                    ).map<DiffFile>((item) => {
+                        return {
+                            path: item.path,
+                            status: item.type,
+                            vaultPath: this.getRelativeVaultPath(item.path),
+                            hash: log.oid,
+                        };
+                    }),
+                },
+                hash: log.oid,
+                refs: [],
+            });
+        }
+        return entries;
     }
 
     updateBasePath(basePath: string): Promise<void> {
@@ -968,6 +1079,16 @@ export class IsomorphicGit extends GitManager {
     async isMergeInProgress(): Promise<boolean> {
         return this.app.vault.adapter.exists(
             this.getMergeStatePath(IsomorphicGit.MERGE_HEAD)
+        );
+    }
+
+    async isRebaseInProgress(): Promise<boolean> {
+        // isomorphic-git cannot rebase, so only another Git client can leave
+        // this state behind.
+        const adapter = this.app.vault.adapter;
+        return (
+            (await adapter.exists(this.getMergeStatePath("rebase-merge"))) ||
+            (await adapter.exists(this.getMergeStatePath("rebase-apply")))
         );
     }
 
@@ -1038,6 +1159,7 @@ export class IsomorphicGit extends GitManager {
             })
         );
 
+        this.app.workspace.trigger("obsidian-git:refs-changed");
         await this.setConfig(
             `branch.${branchInfo.current}.merge`,
             `refs/heads/${branch}`
@@ -1063,14 +1185,25 @@ export class IsomorphicGit extends GitManager {
             ).length;
         }
 
-        return (await this.getFileChangesCount(parent, oid)).length;
+        return await this.getFileChangesCount(parent, oid);
     }
 
     async getFileChangesCount(
         commitHash1: string,
-        commitHash2: string
+        commitHash2: string,
+        cache?: object
+    ): Promise<number> {
+        return (await this.getFileChanges(commitHash1, commitHash2, cache))
+            .length;
+    }
+
+    async getFileChanges(
+        commitHash1: string,
+        commitHash2: string,
+        cache?: object
     ): Promise<WalkDifference[]> {
         return this.walkDifference({
+            cache: cache,
             walkers: [
                 git.TREE({ ref: commitHash1 }),
                 git.TREE({ ref: commitHash2 }),
@@ -1081,36 +1214,52 @@ export class IsomorphicGit extends GitManager {
     async walkDifference({
         walkers,
         dir: base,
+        cache,
     }: {
         walkers: Walker[];
         dir?: string;
+        cache?: object;
     }): Promise<WalkDifference[]> {
         return this.wrapFS(
             typedWalk<WalkDifference>({
                 ...this.getRepo(),
                 trees: walkers,
-                map: async function (
+                cache,
+                map: async (
                     filepath,
                     [A, B]
-                ): Promise<WalkDifference | null | undefined> {
+                ): Promise<WalkDifference | null | undefined> => {
                     if (!worthWalking(filepath, base)) {
                         return null;
                     }
 
-                    if (
-                        (await A?.type()) === "tree" ||
-                        (await B?.type()) === "tree"
-                    ) {
+                    const Atype = await A?.type();
+                    const Btype = await B?.type();
+                    if (Atype === "tree" || Btype === "tree") {
+                        // Skip identical subtrees; the root must stay so walk returns an array.
+                        if (filepath !== "." && Atype === Btype) {
+                            const Aoid = await A?.oid();
+                            if (
+                                Aoid !== undefined &&
+                                Aoid === (await B?.oid())
+                            ) {
+                                return null;
+                            }
+                        }
                         return;
                     }
 
                     // generate ids
-                    const Aoid = await A?.oid();
-                    const Boid = await B?.oid();
+                    const [Aoid, Boid, Amode, Bmode] = await Promise.all([
+                        A?.oid(),
+                        B?.oid(),
+                        A?.mode(),
+                        B?.mode(),
+                    ]);
 
                     // determine modification type
                     let type: WalkDifference["type"] | "equal" = "equal";
-                    if (Aoid !== Boid) {
+                    if (Aoid !== Boid || Amode !== Bmode) {
                         type = "M";
                     }
                     if (Aoid === undefined) {
@@ -1121,9 +1270,10 @@ export class IsomorphicGit extends GitManager {
                     }
 
                     if (Aoid === undefined && Boid === undefined) {
-                        console.log("Something weird happened:");
-                        console.log(A);
-                        console.log(B);
+                        this.plugin.warn(
+                            "Missing object IDs in both Git trees while comparing file:",
+                            filepath
+                        );
                     }
                     if (type === "equal") {
                         return;
@@ -1138,9 +1288,34 @@ export class IsomorphicGit extends GitManager {
         );
     }
 
+    protected override async getStagedForMessage(): Promise<
+        Pick<Status, "staged" | "stagedOutsideVault">
+    > {
+        try {
+            await this.resolveRef("HEAD");
+        } catch (error) {
+            // Without HEAD (first commit) there is no tree to compare with.
+            if (error instanceof Errors.NotFoundError) {
+                return super.getStagedForMessage();
+            }
+            throw error;
+        }
+        // Compare HEAD with the index only, skipping the full working tree walk.
+        const staged = await this.getStagedFiles();
+        return {
+            staged: staged.map(({ path, vaultPath, type }) => ({
+                path,
+                vaultPath,
+                index: type,
+                workingDir: " ",
+            })),
+            stagedOutsideVault: 0,
+        };
+    }
+
     async getStagedFiles(
         dir = "."
-    ): Promise<{ vaultPath: string; path: string }[]> {
+    ): Promise<(WalkDifference & { vaultPath: string })[]> {
         const res = await this.walkDifference({
             walkers: [git.TREE({ ref: "HEAD" }), git.STAGE()],
             dir,
@@ -1149,6 +1324,7 @@ export class IsomorphicGit extends GitManager {
             return {
                 vaultPath: this.getRelativeVaultPath(file.path),
                 path: file.path,
+                type: file.type,
             };
         });
     }
@@ -1283,30 +1459,36 @@ export class IsomorphicGit extends GitManager {
             return undefined;
         };
         if (hash) {
-            const commitContent = await readBlob({
-                ...this.getRepo(),
-                filepath: filePath,
-                oid: hash,
-            })
+            const commitContent = await this.wrapFS(
+                readBlob({
+                    ...this.getRepo(),
+                    filepath: filePath,
+                    oid: hash,
+                })
+            )
                 .then((headBlob) => new TextDecoder().decode(headBlob.blob))
                 .catch((err) => {
                     if (err instanceof git.Errors.NotFoundError)
                         return undefined;
                     throw err;
                 });
-            const commit = await git.readCommit({
-                ...this.getRepo(),
-                oid: hash,
-            });
+            const commit = await this.wrapFS(
+                git.readCommit({
+                    ...this.getRepo(),
+                    oid: hash,
+                })
+            );
 
             const parentOid = commit.commit.parent.first();
             let previousContent: string | undefined;
             if (parentOid) {
-                previousContent = await readBlob({
-                    ...this.getRepo(),
-                    filepath: filePath,
-                    oid: parentOid,
-                })
+                previousContent = await this.wrapFS(
+                    readBlob({
+                        ...this.getRepo(),
+                        filepath: filePath,
+                        oid: parentOid,
+                    })
+                )
                     .then((headBlob) => new TextDecoder().decode(headBlob.blob))
                     .catch((err) => {
                         if (err instanceof git.Errors.NotFoundError)
@@ -1324,22 +1506,26 @@ export class IsomorphicGit extends GitManager {
         }
 
         const stagedBlob = (
-            await typedWalk<Uint8Array>({
-                ...this.getRepo(),
-                trees: [git.STAGE()],
-                map,
-            })
+            await this.wrapFS(
+                typedWalk<Uint8Array>({
+                    ...this.getRepo(),
+                    trees: [git.STAGE()],
+                    map,
+                })
+            )
         ).first();
         const stagedContent = new TextDecoder().decode(stagedBlob);
 
         if (stagedChanges) {
             const headContent = await this.resolveRef("HEAD")
                 .then((oid) =>
-                    readBlob({
-                        ...this.getRepo(),
-                        filepath: filePath,
-                        oid: oid,
-                    })
+                    this.wrapFS(
+                        readBlob({
+                            ...this.getRepo(),
+                            filepath: filePath,
+                            oid: oid,
+                        })
+                    )
                 )
                 .then((headBlob) => new TextDecoder().decode(headBlob.blob))
                 .catch((err) => {
@@ -1373,18 +1559,20 @@ export class IsomorphicGit extends GitManager {
         relativeToVault = true
     ): Promise<string> {
         const filepath = this.getRelativeRepoPath(file, relativeToVault);
-        const { blob } = await readBlob({
-            ...this.getRepo(),
-            oid: commitHash,
-            filepath,
-        });
+        const { blob } = await this.wrapFS(
+            readBlob({
+                ...this.getRepo(),
+                oid: commitHash,
+                filepath,
+            })
+        );
         return new TextDecoder().decode(blob);
     }
 
     async getLastCommitTime(): Promise<Date | undefined> {
         const repo = this.getRepo();
         const oid = await this.resolveRef("HEAD");
-        const commit = await git.readCommit({ ...repo, oid: oid });
+        const commit = await this.wrapFS(git.readCommit({ ...repo, oid: oid }));
         const date = commit.commit.committer.timestamp;
         return new Date(date * 1000);
     }

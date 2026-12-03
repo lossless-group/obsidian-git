@@ -1,20 +1,22 @@
 import debug from "debug";
 import * as fsPromises from "fs/promises";
 import type { FileSystemAdapter } from "obsidian";
-import { normalizePath, Notice, Platform } from "obsidian";
+import { Notice, Platform } from "obsidian";
 import * as path from "path";
 import { resolve, sep } from "path";
 import type * as simple from "simple-git";
-import { simpleGit, GitError, CleanOptions } from "simple-git";
+import { simpleGit, GitError, GitPluginError, CleanOptions } from "simple-git";
 import {
-    ASK_PASS_INPUT_FILE,
     ASK_PASS_SCRIPT,
     ASK_PASS_SCRIPT_FILE,
     DEFAULT_WIN_GIT_PATH,
     GIT_LINE_AUTHORING_MOVEMENT_DETECTION_MINIMAL_LENGTH,
 } from "src/constants";
 import type { LineAuthorFollowMovement } from "src/editor/lineAuthor/model";
-import { GeneralModal } from "src/ui/modals/generalModal";
+import type {
+    AutoCommitGlobSelection,
+    AutoCommitSelectedFiles,
+} from "../autoCommitGlobs";
 import type ObsidianGit from "../main";
 import type {
     Blame,
@@ -30,33 +32,40 @@ import type {
 } from "../types";
 import { GitConflictError, GitOperation, NoNetworkError } from "../types";
 import { impossibleBranch, spawnAsync, splitRemoteBranch } from "../utils";
+import { AskpassServer } from "./askpassServer";
 import { GitManager } from "./gitManager";
 
 export class SimpleGit extends GitManager {
     git!: simple.SimpleGit;
     absoluteRepoPath!: string;
-    watchAbortController: AbortController | undefined;
+    private askpassServer: AskpassServer | undefined;
+    private unloaded = false;
     useDefaultWindowsGitPath: boolean = false;
     constructor(plugin: ObsidianGit) {
         super(plugin);
     }
 
     async setGitInstance(ignoreError = false): Promise<void> {
-        if (await this.isGitInstalled()) {
+        if (this.unloaded) return;
+        this.askpassServer?.stop();
+        this.askpassServer = undefined;
+        const gitInstalled = await this.isGitInstalled();
+        if (this.unloaded) return;
+        if (gitInstalled) {
             const adapter = this.app.vault.adapter as FileSystemAdapter;
             const vaultBasePath = adapter.getBasePath();
             let basePath = vaultBasePath;
-            // Because the basePath setting is a relative path, a leading `/` must
-            // be appended before concatenating with the path.
             if (this.plugin.settings.basePath) {
-                const exists = await adapter.exists(
-                    normalizePath(this.plugin.settings.basePath)
+                const customBasePath = path.join(
+                    vaultBasePath,
+                    this.plugin.settings.basePath
                 );
-                if (exists) {
-                    basePath = path.join(
-                        vaultBasePath,
+                if (
+                    await this.plugin.fileSystem.exists(
                         this.plugin.settings.basePath
-                    );
+                    )
+                ) {
+                    basePath = customBasePath;
                 } else if (!ignoreError) {
                     new Notice("ObsidianGit: Base path does not exist");
                 }
@@ -79,11 +88,15 @@ export class SimpleGit extends GitManager {
                 envs["GIT_WORK_TREE"] = basePath;
             }
             for (const envVar of envVars) {
-                const [key, value] = envVar.split("=");
-                if (key === undefined) continue;
+                const separator = envVar.indexOf("=");
+                if (separator <= 0) continue;
+
+                const key = envVar.slice(0, separator);
+                const value = envVar.slice(separator + 1);
                 envs[key] = value;
             }
 
+            const timeoutSeconds = this.plugin.settings.gitTimeout;
             this.git = simpleGit({
                 baseDir: basePath,
                 binary:
@@ -92,12 +105,25 @@ export class SimpleGit extends GitManager {
                         ? DEFAULT_WIN_GIT_PATH
                         : undefined),
                 config: ["core.quotepath=off"],
+                // Both output streams reset the timer, including progress updates.
+                timeout: { block: timeoutSeconds * 1000 },
+                errors: (error) => {
+                    if (
+                        error instanceof GitPluginError &&
+                        error.plugin === "timeout"
+                    ) {
+                        error.message = `Git command timed out after ${timeoutSeconds} second${timeoutSeconds === 1 ? "" : "s"} without output. Check for pending authentication, a locked SSH agent, or an unreachable remote. Increase or disable the Git inactivity timeout in settings if needed.`;
+                    }
+                    return error;
+                },
                 // Preserve the inherited and user-configured environment
                 allowEnvironment: [
                     ...Object.keys(envs),
+                    "GIT_ASKPASS",
                     "SSH_ASKPASS",
                     "SSH_ASKPASS_REQUIRE",
-                    "OBSIDIAN_GIT_CREDENTIALS_INPUT",
+                    "OBSIDIAN_GIT_ASKPASS_PORT",
+                    "OBSIDIAN_GIT_ASKPASS_TOKEN",
                     "OBSIDIAN_GIT",
                 ],
                 progress: (progress) => {
@@ -150,6 +176,7 @@ export class SimpleGit extends GitManager {
                 this.absoluteRepoPath = absoluteRoot;
                 await this.git.cwd(absoluteRoot);
             }
+            if (this.unloaded) return;
 
             const absolutePluginConfigPath = path.join(
                 vaultBasePath,
@@ -161,24 +188,27 @@ export class SimpleGit extends GitManager {
                 absolutePluginConfigPath,
                 ASK_PASS_SCRIPT_FILE
             );
+            // Remove any credential files left by the previous bridge.
+            const legacyInput = path.join(
+                absolutePluginConfigPath,
+                ".git_credentials_input"
+            );
+            await fsPromises.rm(legacyInput, { force: true });
+            await fsPromises.rm(`${legacyInput}.response`, { force: true });
+            if (this.unloaded) return;
 
             if (envs["SSH_ASKPASS"] == undefined) {
+                if (!(await this.startAskpass(askPassPath, envs))) return;
                 envs["SSH_ASKPASS"] = askPassPath;
-            }
+                if (envs["GIT_ASKPASS"] == undefined) {
+                    envs["GIT_ASKPASS"] = askPassPath;
+                }
 
-            // OpenSSH requires DISPLAY variable to be set for SSH_ASKPASS to
-            // detect a graphical environment. This is not the case for e.g.
-            // Windows. Setting SSH_ASKPASS_REQUIRE to "force" makes it use
-            // SSH_ASKPASS even without DISPLAY, which allows the askpass script
-            // to work on Windows as well.
-            envs["SSH_ASKPASS_REQUIRE"] = "force";
-            envs["OBSIDIAN_GIT_CREDENTIALS_INPUT"] = path.join(
-                absolutePluginConfigPath,
-                ASK_PASS_INPUT_FILE
-            );
-            if (envs["SSH_ASKPASS"] == askPassPath) {
-                this.askpass().catch((e) => this.plugin.displayError(e));
+                // OpenSSH uses the askpass program without DISPLAY when this
+                // is forced, including on Windows.
+                envs["SSH_ASKPASS_REQUIRE"] = "force";
             }
+            if (this.unloaded) return;
 
             envs["OBSIDIAN_GIT"] = "1";
 
@@ -278,101 +308,38 @@ export class SimpleGit extends GitManager {
             .length;
     }
 
-    private get absPluginConfigPath(): string {
-        const adapter = this.app.vault.adapter as FileSystemAdapter;
-        const vaultPath = adapter.getBasePath();
-        return path.join(
-            vaultPath,
-            this.app.vault.configDir,
-            "plugins",
-            "obsidian-git"
-        );
-    }
-
     private get relPluginConfigPath(): string {
         return path.join(this.app.vault.configDir, "plugins", "obsidian-git");
     }
-    async askpass(): Promise<void> {
-        const adapter = this.app.vault.adapter as FileSystemAdapter;
-        const relPluginConfigDir =
-            this.app.vault.configDir + "/plugins/obsidian-git/";
 
+    private async startAskpass(
+        askPassPath: string,
+        envs: NodeJS.ProcessEnv
+    ): Promise<boolean> {
         await this.addAskPassScriptToExclude();
+        if (this.unloaded) return false;
+        await fsPromises.writeFile(askPassPath, ASK_PASS_SCRIPT);
+        await fsPromises.chmod(askPassPath, 0o755);
+        if (this.unloaded) return false;
 
-        await fsPromises.writeFile(
-            path.join(this.absPluginConfigPath, ASK_PASS_SCRIPT_FILE),
-            ASK_PASS_SCRIPT
-        );
-        await fsPromises.chmod(
-            path.join(this.absPluginConfigPath, ASK_PASS_SCRIPT_FILE),
-            0o755
-        );
-        this.watchAbortController = new AbortController();
-        const { signal } = this.watchAbortController;
+        const server = new AskpassServer(this.plugin);
+        this.askpassServer?.stop();
+        this.askpassServer = server;
+        let port: number;
+        let token: string;
         try {
-            const watcher = fsPromises.watch(this.absPluginConfigPath, {
-                signal,
-            });
-
-            for await (const event of watcher) {
-                if (event.filename != ASK_PASS_INPUT_FILE) continue;
-                const triggerFilePath =
-                    relPluginConfigDir + ASK_PASS_INPUT_FILE;
-
-                // Wait a bit to ensure the file is fully removed
-                await new Promise((res) => window.setTimeout(res, 200));
-                if (!(await adapter.exists(triggerFilePath))) continue;
-
-                const data = await adapter.read(triggerFilePath);
-                let notice: Notice | undefined;
-                // The text is too long for the modal, so a notice is shown instead
-                if (data.length > 60) {
-                    notice = new Notice(data, 999_999);
-                }
-                let obscure = true;
-
-                // This does only work for English output.
-                // There is no general way detect the type of input asked for.
-                // We could enfore english output, but that is not beneficial
-                // for the user either.
-                if (data.contains("Username for")) {
-                    obscure = false;
-                }
-                const response = await new GeneralModal(this.plugin, {
-                    allowEmpty: true,
-                    obscure,
-                    placeholder:
-                        data.length > 60
-                            ? "Enter a response to the message."
-                            : data,
-                }).openAndGetResult();
-                notice?.hide();
-
-                // Just in case the trigger file was removed while the modal was open
-                if (await adapter.exists(triggerFilePath)) {
-                    await adapter.write(
-                        `${triggerFilePath}.response`,
-                        response ?? ""
-                    );
-                }
-            }
+            ({ port, token } = await server.start());
         } catch (error) {
-            this.plugin.displayError(error);
-            await fsPromises.rm(
-                path.join(this.absPluginConfigPath, ASK_PASS_SCRIPT_FILE),
-                { force: true }
-            );
-            await fsPromises.rm(
-                path.join(
-                    this.absPluginConfigPath,
-                    `${ASK_PASS_SCRIPT_FILE}.response`
-                ),
-                { force: true }
-            );
-            await new Promise((res) => window.setTimeout(res, 5000));
-            this.plugin.log("Retry watch for ask pass");
-            await this.askpass();
+            if (this.unloaded || this.askpassServer !== server) return false;
+            throw error;
         }
+        if (this.unloaded || this.askpassServer !== server) {
+            server.stop();
+            return false;
+        }
+        envs["OBSIDIAN_GIT_ASKPASS_PORT"] = `${port}`;
+        envs["OBSIDIAN_GIT_ASKPASS_TOKEN"] = token;
+        return true;
     }
 
     /**
@@ -429,7 +396,9 @@ export class SimpleGit extends GitManager {
     }
 
     unload(): void {
-        this.watchAbortController?.abort();
+        this.unloaded = true;
+        this.askpassServer?.stop();
+        this.askpassServer = undefined;
     }
 
     async status(opts?: { path?: string }): Promise<Status> {
@@ -482,14 +451,95 @@ export class SimpleGit extends GitManager {
         };
     }
 
+    async selectAutoCommitFiles(
+        status: Status,
+        selection: AutoCommitGlobSelection
+    ): Promise<AutoCommitSelectedFiles> {
+        if (selection.mode === "exclude" && selection.globs.length === 0) {
+            return { files: status.changed, selection };
+        }
+        if (selection.mode === "include" && selection.globs.length === 0) {
+            return { files: [], selection };
+        }
+
+        const selectedStatus = async (pathspecs: string[]) => {
+            const result = await this.git.status([
+                "--untracked-files=all",
+                "--",
+                ...pathspecs,
+            ]);
+            const conflictedPaths = new Set(
+                result.conflicted.map((path) => this.formatPath({ path }).path)
+            );
+            return result.files
+                .map<FileStatusResult>((file) => {
+                    const formatted = this.formatPath(file);
+                    return {
+                        path: formatted.path,
+                        from: formatted.from,
+                        vaultPath: this.getRelativeVaultPath(formatted.path),
+                        index: file.index === "?" ? "U" : file.index,
+                        workingDir:
+                            file.working_dir === "?" ? "U" : file.working_dir,
+                    };
+                })
+                .filter(
+                    (file) =>
+                        file.workingDir !== " " &&
+                        !conflictedPaths.has(file.path)
+                );
+        };
+
+        if (selection.mode === "exclude") {
+            const files = await selectedStatus([
+                ".",
+                ...selection.globs.map((glob) => `:(exclude,glob)${glob}`),
+            ]);
+            return { files, selection };
+        }
+
+        // Git add rejects include pathspecs that match no files. Keep only
+        // patterns with eligible changes, and use Git itself to match them.
+        const files = new Map<string, FileStatusResult>();
+        const activeGlobs: string[] = [];
+        for (const glob of selection.globs) {
+            const matches = await selectedStatus([`:(glob)${glob}`]);
+            if (matches.length === 0) continue;
+            activeGlobs.push(glob);
+            for (const file of matches) files.set(file.path, file);
+        }
+        return {
+            files: [...files.values()],
+            selection: { mode: "include", globs: activeGlobs },
+        };
+    }
+
     async isMergeInProgress(): Promise<boolean> {
-        const mergeHead = await this.git.revparse(["--git-path", "MERGE_HEAD"]);
-        const mergeHeadPath = path.resolve(
+        return this.gitPathExists("MERGE_HEAD");
+    }
+
+    async isRebaseInProgress(): Promise<boolean> {
+        // Git keeps the state of an unfinished rebase in one of these
+        // directories, depending on the rebase backend. `git am` uses
+        // rebase-apply as well.
+        return (
+            (await this.gitPathExists("rebase-merge")) ||
+            (await this.gitPathExists("rebase-apply"))
+        );
+    }
+
+    /**
+     * Checks for a file or directory inside the Git directory. Git resolves
+     * the location, so worktrees, submodules and a custom Git directory work.
+     */
+    private async gitPathExists(gitPath: string): Promise<boolean> {
+        const resolved = await this.git.revparse(["--git-path", gitPath]);
+        const absolutePath = path.resolve(
             this.absoluteRepoPath,
-            mergeHead.trim()
+            resolved.trim()
         );
         try {
-            await fsPromises.access(mergeHeadPath);
+            await fsPromises.access(absolutePath);
             return true;
         } catch (error) {
             if (
@@ -653,9 +703,15 @@ export class SimpleGit extends GitManager {
 
     async commitAll({
         message,
+        status,
+        unstagedFiles,
+        selection,
         amend,
     }: {
         message: string;
+        status?: Status;
+        unstagedFiles?: FileStatusResult[];
+        selection?: AutoCommitGlobSelection;
         amend?: boolean;
     }): Promise<number> {
         return this.withGitOperation(GitOperation.commit, async () => {
@@ -668,16 +724,42 @@ export class SimpleGit extends GitManager {
                         .commit(await this.formatCommitMessage(message));
                 }
             }
-            const vaultPath = this.getVaultPathspec();
-            await this.git.add(
-                vaultPath == undefined ? "-A" : ["-A", "--", vaultPath]
-            );
+            if (selection?.mode === "include") {
+                if (unstagedFiles == undefined) {
+                    selection = (
+                        await this.selectAutoCommitFiles(
+                            status ?? (await this.status()),
+                            selection
+                        )
+                    ).selection;
+                }
+                if (selection.globs.length > 0) {
+                    await this.git.add([
+                        "-A",
+                        "--",
+                        ...selection.globs.map((glob) => `:(glob)${glob}`),
+                    ]);
+                }
+            } else if (selection?.globs.length) {
+                await this.git.add([
+                    "-A",
+                    "--",
+                    ".",
+                    ...selection.globs.map((glob) => `:(exclude,glob)${glob}`),
+                ]);
+            } else {
+                const vaultPath = this.getVaultPathspec();
+                await this.git.add(
+                    vaultPath == undefined ? "-A" : ["-A", "--", vaultPath]
+                );
+            }
 
             const res = await this.git.commit(
                 await this.formatCommitMessage(message),
                 amend ? ["--amend"] : []
             );
             this.app.workspace.trigger("obsidian-git:head-change");
+            this.app.workspace.trigger("obsidian-git:refs-changed");
             return this.getCommittedFilesCount(res.summary.changes);
         });
     }
@@ -696,6 +778,7 @@ export class SimpleGit extends GitManager {
                     amend ? ["--amend"] : []
                 );
                 this.app.workspace.trigger("obsidian-git:head-change");
+                this.app.workspace.trigger("obsidian-git:refs-changed");
                 return this.getCommittedFilesCount(res.summary.changes);
             } catch (error) {
                 return this.throwConflictError(error);
@@ -742,13 +825,16 @@ export class SimpleGit extends GitManager {
 
     async applyPatch(patch: string): Promise<void> {
         const patchPath = path.join(this.relPluginConfigPath, "patch");
-        await this.app.vault.adapter.write(patchPath, patch);
-        await this.git.applyPatch(patchPath, {
-            "--cached": null,
-            "--unidiff-zero": null,
-            "--whitespace": "nowarn",
-        });
-        await this.app.vault.adapter.remove(patchPath);
+        await this.plugin.fileSystem.write(patchPath, patch);
+        try {
+            await this.git.applyPatch(this.getRelativeRepoPath(patchPath), {
+                "--cached": null,
+                "--unidiff-zero": null,
+                "--whitespace": "nowarn",
+            });
+        } finally {
+            await this.plugin.fileSystem.remove(patchPath);
+        }
     }
 
     async getUntrackedPaths(opts: { path?: string }): Promise<string[]> {
@@ -820,6 +906,7 @@ export class SimpleGit extends GitManager {
                 }
 
                 await this.git.fetch();
+                this.app.workspace.trigger("obsidian-git:refs-changed");
                 const upstreamCommit = await this.git.revparse([
                     branchInfo.tracking,
                 ]);
@@ -878,6 +965,7 @@ export class SimpleGit extends GitManager {
                     }
 
                     this.app.workspace.trigger("obsidian-git:head-change");
+                    this.app.workspace.trigger("obsidian-git:refs-changed");
 
                     const filesChanged = await this.git.diff([
                         `${localCommit}..${afterMergeCommit}`,
@@ -978,6 +1066,7 @@ export class SimpleGit extends GitManager {
                 }
 
                 await this.git.push();
+                this.app.workspace.trigger("obsidian-git:refs-changed");
 
                 return remoteChangedFiles === 0
                     ? { status: "up-to-date" }
@@ -1075,6 +1164,7 @@ export class SimpleGit extends GitManager {
             await this.git.reset(["--soft", pushTarget.ref]);
             await this.git.raw(["commit", "-C", oldHead]);
             this.app.workspace.trigger("obsidian-git:head-change");
+            this.app.workspace.trigger("obsidian-git:refs-changed");
         });
     }
 
@@ -1163,14 +1253,14 @@ export class SimpleGit extends GitManager {
                 "branch",
                 "--list",
                 "--no-color",
-                "--format=%(refname)%00%(upstream:short)",
+                "--format=%(refname)%09%(upstream:short)",
             ]),
         ]);
 
         let tracking: string | undefined;
         const branches: string[] = [];
         for (const line of refs.split("\n")) {
-            const [ref, upstream] = line.split("\0");
+            const [ref, upstream] = line.split("\t");
             if (!ref?.startsWith("refs/heads/")) continue;
             const branch = ref.slice("refs/heads/".length);
             branches.push(branch);
@@ -1362,15 +1452,18 @@ export class SimpleGit extends GitManager {
                     }
                 }
             }
+            this.app.workspace.trigger("obsidian-git:refs-changed");
         });
     }
 
     async createBranch(branch: string): Promise<void> {
         await this.git.checkout(["-b", branch]);
+        this.app.workspace.trigger("obsidian-git:refs-changed");
     }
 
     async deleteBranch(branch: string, force: boolean): Promise<void> {
         await this.git.branch([force ? "-D" : "-d", branch]);
+        this.app.workspace.trigger("obsidian-git:refs-changed");
     }
 
     async branchIsMerged(branch: string): Promise<boolean> {
@@ -1420,6 +1513,7 @@ export class SimpleGit extends GitManager {
     async fetch(remote?: string): Promise<void> {
         return this.withGitOperation(GitOperation.fetch, async () => {
             await this.git.fetch(remote != undefined ? [remote] : []);
+            this.app.workspace.trigger("obsidian-git:refs-changed");
         });
     }
 
@@ -1452,6 +1546,7 @@ export class SimpleGit extends GitManager {
 
     async removeRemote(remoteName: string) {
         await this.git.removeRemote(remoteName);
+        this.app.workspace.trigger("obsidian-git:refs-changed");
     }
 
     /**
@@ -1475,6 +1570,7 @@ export class SimpleGit extends GitManager {
                     remote,
                     `${branchInfo.current}:${remoteBranchName}`,
                 ]);
+                this.app.workspace.trigger("obsidian-git:refs-changed");
             }
         }
     }
@@ -1511,6 +1607,7 @@ export class SimpleGit extends GitManager {
         const firstPart = parts[0];
         if (firstPart === undefined) return "";
         const res = await this.git.raw(firstPart, ...parts.slice(1));
+        this.app.workspace.trigger("obsidian-git:refs-changed");
         return res;
     }
 
@@ -1520,8 +1617,8 @@ export class SimpleGit extends GitManager {
         // Documentation: https://git-scm.com/docs/git-rev-parse
 
         if (
-            !(await this.app.vault.adapter.exists(
-                path.dirname(repositoryRelativeFile)
+            !(await this.plugin.fileSystem.exists(
+                this.getRelativeVaultPath(path.dirname(repositoryRelativeFile))
             ))
         ) {
             return undefined;
@@ -1556,9 +1653,9 @@ export class SimpleGit extends GitManager {
             return undefined; // not in submodule
         }
 
-        const fsAdapter = this.app.vault.adapter as FileSystemAdapter;
-        const absolutePath = fsAdapter.getFullPath(
-            path.normalize(repositoryRelativeFile)
+        const absolutePath = path.join(
+            this.absoluteRepoPath,
+            repositoryRelativeFile
         );
         const newRelativePath = path.relative(submoduleRoot, absolutePath);
 
@@ -1616,9 +1713,9 @@ export class SimpleGit extends GitManager {
         if (error instanceof GitError) {
             const message = String(error.message);
             const networkFailure =
-                message.contains("Could not resolve host") ||
-                message.contains("Unable to resolve host") ||
-                message.contains("Unable to open connection") ||
+                message.includes("Could not resolve host") ||
+                message.includes("Unable to resolve host") ||
+                message.includes("Unable to open connection") ||
                 message.match(
                     /ssh: connect to host .*? port .*?: Operation timed out/
                 ) != null ||

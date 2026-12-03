@@ -28,6 +28,7 @@ import type { GitManager } from "./gitManager/gitManager";
 import { IsomorphicGit } from "./gitManager/isomorphicGit";
 import { SimpleGit } from "./gitManager/simpleGit";
 import { LocalStorageSettings } from "./setting/localStorageSettings";
+import { GitServerPassword } from "./setting/gitServerPassword";
 import Tools from "./tools";
 import type {
     ElectronWindow,
@@ -42,6 +43,7 @@ import SplitDiffView from "./ui/diff/splitDiffView";
 import HistoryView from "./ui/history/historyView";
 import ReadOnlyFileView from "./ui/readOnlyFileView";
 import { MergeConflictModal } from "./ui/modals/mergeConflictModal";
+import { RebaseConflictModal } from "./ui/modals/rebaseConflictModal";
 import GitView from "./ui/sourceControl/sourceControl";
 import { BranchStatusBar } from "./ui/statusBar/branchStatusBar";
 import { HunkActions } from "./editor/signs/hunkActions";
@@ -49,13 +51,16 @@ import { coalesce } from "./coalesce";
 import { EditorIntegration } from "./editor/editorIntegration";
 import { runGitAction, type GitActionResult } from "./gitAction";
 import { GitActions } from "./gitActions";
+import { RepoFileSystem } from "./repoFileSystem";
 
 export default class ObsidianGit extends Plugin {
+    fileSystem = new RepoFileSystem(this.app);
     gitActions = new GitActions(this);
     gitManager!: GitManager;
     automaticsManager = new AutomaticsManager(this);
     tools = new Tools(this);
     localStorage = new LocalStorageSettings(this);
+    gitServerPassword = new GitServerPassword(this);
     settings!: ObsidianGitSettings;
     settingsTab?: ObsidianGitSettingsTab;
     statusBar?: StatusBar;
@@ -64,6 +69,7 @@ export default class ObsidianGit extends Plugin {
         operation: GitOperation.idle,
         offlineMode: false,
         mergeInProgress: false,
+        rebaseInProgress: false,
     };
     lastPulledFiles!: FileStatusResult[];
     gitReady = false;
@@ -107,8 +113,10 @@ export default class ObsidianGit extends Plugin {
         this.app.workspace.trigger("obsidian-git:loading-status");
         this.cachedStatus = await this.gitManager.status();
         const newMergeInProgress = await this.gitManager.isMergeInProgress();
+        const newRebaseInProgress = await this.gitManager.isRebaseInProgress();
         this.setPluginState({
             mergeInProgress: newMergeInProgress,
+            rebaseInProgress: newRebaseInProgress,
         });
         await this.branchBar?.display();
 
@@ -169,13 +177,6 @@ export default class ObsidianGit extends Plugin {
     refreshUpdatedHead() {}
 
     async onload() {
-        console.log(
-            "loading " +
-                this.manifest.name +
-                " plugin: v" +
-                this.manifest.version
-        );
-
         pluginRef.plugin = this;
 
         this.localStorage.migrate();
@@ -494,10 +495,11 @@ export default class ObsidianGit extends Plugin {
             await this.saveSettings();
         }
         if (this.settings.username != undefined) {
-            this.localStorage.setPassword(this.settings.username);
+            this.localStorage.setLegacyPassword(this.settings.username);
             this.settings.username = undefined;
             await this.saveSettings();
         }
+        await this.gitServerPassword.migrateLegacy();
     }
 
     unloadPlugin() {
@@ -524,8 +526,6 @@ export default class ObsidianGit extends Plugin {
 
     onunload() {
         this.unloadPlugin();
-
-        console.log("unloading " + this.manifest.name + " plugin");
     }
 
     async loadSettings() {
@@ -615,8 +615,9 @@ export default class ObsidianGit extends Plugin {
                     this.editorIntegration.onReady();
 
                     this.app.workspace.trigger("obsidian-git:refresh");
-                    /// Among other things, this notifies the history view that git is ready
                     this.app.workspace.trigger("obsidian-git:head-change");
+                    // Notify the history view that Git is ready.
+                    this.app.workspace.trigger("obsidian-git:refs-changed");
 
                     if (
                         !fromReload &&
@@ -638,8 +639,8 @@ export default class ObsidianGit extends Plugin {
 
                     break;
                 default:
-                    this.log(
-                        "Something weird happened. The 'checkRequirements' result is " +
+                    this.warn(
+                        "Unexpected 'checkRequirements' result: " +
                             String(result)
                     );
             }
@@ -699,6 +700,10 @@ export default class ObsidianGit extends Plugin {
 
     openMergeConflictHelp(): void {
         new MergeConflictModal(this).open();
+    }
+
+    openRebaseConflictHelp(): void {
+        new RebaseConflictModal(this).open();
     }
 
     onActiveLeafChange(leaf: WorkspaceLeaf | null): void {
@@ -802,6 +807,10 @@ export default class ObsidianGit extends Plugin {
     }
 
     log(...data: unknown[]) {
-        console.log(`${this.manifest.id}:`, ...data);
+        console.debug(`${this.manifest.id}:`, ...data);
+    }
+
+    warn(...data: unknown[]) {
+        console.warn(`${this.manifest.id}:`, ...data);
     }
 }

@@ -1,6 +1,10 @@
 import { hostname as osHostname } from "os";
 import { type App, moment, Platform } from "obsidian";
 import type ObsidianGit from "../main";
+import type {
+    AutoCommitGlobSelection,
+    AutoCommitSelectedFiles,
+} from "../autoCommitGlobs";
 import { GitOperation } from "../types";
 import type {
     BranchInfo,
@@ -11,7 +15,6 @@ import type {
     PushResult,
     Status,
     TreeItem,
-    UnstagedFile,
 } from "../types";
 
 export abstract class GitManager {
@@ -37,12 +40,25 @@ export abstract class GitManager {
 
     abstract status(opts?: { path?: string }): Promise<Status>;
 
+    abstract selectAutoCommitFiles(
+        status: Status,
+        selection: AutoCommitGlobSelection
+    ): Promise<AutoCommitSelectedFiles>;
+
     abstract isMergeInProgress(): Promise<boolean>;
+
+    /**
+     * Whether a rebase has stopped before finishing, for example because of a
+     * conflict. HEAD is detached until the rebase is continued or aborted.
+     */
+    abstract isRebaseInProgress(): Promise<boolean>;
 
     abstract commitAll(_: {
         message: string;
         status?: Status;
-        unstagedFiles?: UnstagedFile[];
+        unstagedFiles?: FileStatusResult[];
+        /** Repository-relative globs applied only to automatic staging. */
+        selection?: AutoCommitGlobSelection;
         amend?: boolean;
     }): Promise<number>;
 
@@ -331,10 +347,17 @@ export abstract class GitManager {
         return res;
     }
 
+    /** Staged files for commit message templates; backends may override with a cheaper lookup. */
+    protected async getStagedForMessage(): Promise<
+        Pick<Status, "staged" | "stagedOutsideVault">
+    > {
+        return this.status();
+    }
+
     async formatCommitMessage(template: string): Promise<string> {
-        let status: Status | undefined;
+        let status: Pick<Status, "staged" | "stagedOutsideVault"> | undefined;
         if (template.includes("{{numFiles}}")) {
-            status = await this.status();
+            status = await this.getStagedForMessage();
             const numFiles = status.staged.length + status.stagedOutsideVault;
             template = template.replace("{{numFiles}}", String(numFiles));
         }
@@ -347,7 +370,7 @@ export abstract class GitManager {
         }
 
         if (template.includes("{{files}}")) {
-            status = status ?? (await this.status());
+            status = status ?? (await this.getStagedForMessage());
 
             const changeset: { [key: string]: string[] } = {};
             let files: string;
@@ -382,7 +405,7 @@ export abstract class GitManager {
             moment().format(this.plugin.settings.commitDateFormat)
         );
         if (this.plugin.settings.listChangedFilesInMessageBody) {
-            const status2 = status ?? (await this.status());
+            const status2 = status ?? (await this.getStagedForMessage());
             let files: string;
             // If there are more than 100 files, we don't list them all
             if (status2.staged.length + status2.stagedOutsideVault < 100) {

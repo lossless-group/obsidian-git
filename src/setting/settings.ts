@@ -9,6 +9,7 @@ import {
     Notice,
     Platform,
     PluginSettingTab,
+    SecretComponent,
     Setting,
     SettingPage,
 } from "obsidian";
@@ -16,6 +17,7 @@ import {
     DATE_TIME_FORMAT_SECONDS,
     DEFAULT_SETTINGS,
     GIT_LINE_AUTHORING_MOVEMENT_DETECTION_MINIMAL_LENGTH,
+    HISTORY_VIEW_CONFIG,
 } from "src/constants";
 import { IsomorphicGit } from "src/gitManager/isomorphicGit";
 import { SimpleGit } from "src/gitManager/simpleGit";
@@ -29,6 +31,7 @@ import type {
 } from "src/editor/lineAuthor/model";
 import type ObsidianGit from "src/main";
 import type { ObsidianGitSettings } from "src/types";
+import type HistoryView from "src/ui/history/historyView";
 import { convertToRgb, rgbToString } from "src/utils";
 
 const FORMAT_STRING_REFERENCE_URL =
@@ -156,11 +159,21 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
         if (storedKey === "differentIntervalCommitAndPush") this.update();
         if (storedKey.startsWith("hunks.")) {
             this.plugin.editorIntegration.refreshSignsSettings();
+        } else if (storedKey === "conflictResolutionMode") {
+            this.plugin.editorIntegration.refreshConflictSettings();
         } else if (
             storedKey === "authorInHistoryView" ||
             storedKey === "dateInHistoryView" ||
-            storedKey === "limitToVault"
+            storedKey === "commitDateFormat"
         ) {
+            for (const leaf of this.app.workspace.getLeavesOfType(
+                HISTORY_VIEW_CONFIG.type
+            )) {
+                if (!(leaf.isDeferred ?? false)) {
+                    await (leaf.view as HistoryView).reload();
+                }
+            }
+        } else if (storedKey === "limitToVault") {
             await this.plugin.refresh();
         } else if (storedKey === "refreshSourceControlTimer") {
             this.plugin.setRefreshDebouncer();
@@ -246,11 +259,27 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
                             validate: validateInteger,
                         },
                     },
-                    this.toggle(
-                        `Auto ${automatic} only staged files`,
-                        "autoCommitOnlyStaged",
-                        `Only staged files are committed on auto ${automatic}.`
-                    ),
+                    {
+                        name: `Auto ${automatic} glob mode`,
+                        desc: "Exclude leaves matching files unstaged. Include stages only matching files; an empty include list commits staged files only. Configured globs override the vault limit for auto staging.",
+                        control: {
+                            type: "dropdown",
+                            key: "autoCommitGlobMode",
+                            options: {
+                                exclude: "Exclude matches",
+                                include: "Include matches",
+                            },
+                        },
+                    },
+                    {
+                        name: `Globs for auto ${automatic}`,
+                        desc: `One repository-relative Git glob per line, with / as the separator. For example, scripts/** matches a folder and **/*.tmp matches files anywhere. An empty include list stages no unstaged files.`,
+                        control: {
+                            type: "textarea",
+                            key: "autoCommitGlobs",
+                            placeholder: "scripts/**\n**/*.tmp",
+                        },
+                    },
                     this.toggle(
                         `Specify custom commit message on auto ${automatic}`,
                         "customMessageOnAutoBackup",
@@ -322,8 +351,10 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
                                     )
                                     .setValue(this.settings.commitDateFormat)
                                     .onChange(async (value) => {
-                                        this.settings.commitDateFormat = value;
-                                        await this.plugin.saveSettings();
+                                        await this.setControlValue(
+                                            "commitDateFormat",
+                                            value
+                                        );
                                     })
                             );
                             setting.descEl.createSpan({
@@ -476,12 +507,24 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
             {
                 type: "page",
                 name: "Editor",
-                desc: "Hunk controls and line author information.",
-                visible: () => ready() && desktop(),
+                desc: "Merge conflict resolution, hunk controls, and line author information.",
+                visible: ready,
                 items: [
+                    this.dropdown(
+                        "Show merge conflict resolution",
+                        "conflictResolutionMode",
+                        {
+                            both: "Both editing modes",
+                            "live-preview": "Live Preview only",
+                            source: "Source mode only",
+                            disabled: "Disabled",
+                        },
+                        "Choose where conflict highlights and resolution buttons appear."
+                    ),
                     {
                         type: "group",
                         heading: "Hunk management",
+                        visible: desktop,
                         items: [
                             this.toggle(
                                 "Signs",
@@ -508,6 +551,7 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
                         type: "page",
                         name: "Line author information",
                         desc: "Commit hash, author, date, and age coloring next to each line.",
+                        visible: desktop,
                         page: () => new LineAuthorSettingsPage(this),
                     },
                 ],
@@ -658,17 +702,20 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
                     },
                     {
                         name: "Git server password or access token",
-                        desc: "Stored on this device. The saved value is not shown again.",
+                        desc: "Select or create a secret stored on this device for this vault.",
                         visible: mobile,
                         render: (setting) => {
-                            setting.addText((text) => {
-                                text.inputEl.autocapitalize = "off";
-                                text.inputEl.autocomplete = "off";
-                                text.inputEl.spellcheck = false;
-                                text.onChange((value) =>
-                                    this.plugin.localStorage.setPassword(value)
-                                );
-                            });
+                            setting.addComponent((el) =>
+                                new SecretComponent(this.app, el)
+                                    .setValue(
+                                        this.settings.gitServerPasswordSecret
+                                    )
+                                    .onChange(async (value) => {
+                                        this.settings.gitServerPasswordSecret =
+                                            value ?? "";
+                                        await this.plugin.saveSettings();
+                                    })
+                            );
                         },
                     },
                     {
@@ -718,8 +765,20 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
                     this.toggle(
                         "Limit file operations to the vault",
                         "limitToVault",
-                        "Limit status, staging, unstaging, discarding, and submodule updates to the vault where possible. Repository history and remote actions remain repository-wide."
+                        "Limit status, staging, unstaging, discarding, and submodule updates to the vault where possible. Configured auto commit globs take precedence for automatic staging. Repository history and remote actions remain repository-wide."
                     ),
+                    {
+                        name: "Git inactivity timeout (seconds)",
+                        desc: "Abort Git commands after this many seconds without output. Progress output resets the timer. Set to 0 to disable. Restart Obsidian to apply.",
+                        visible: desktop,
+                        control: {
+                            type: "number",
+                            key: "gitTimeout",
+                            min: 0,
+                            step: 1,
+                            validate: validateInteger,
+                        },
+                    },
                     {
                         name: "Custom Git binary path",
                         desc: "Path to the Git executable for a custom installation.",
@@ -1347,10 +1406,10 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
             ? `abcdef Author Name ${today}`
             : "invalid color";
 
-        descEl.createEl("div", {
+        descEl.createDiv({
             text: text,
+            cls: "line-author-settings-preview",
             attr: {
-                class: "line-author-settings-preview",
                 style: `background-color: ${rgbStr}; width: 30ch;`,
             },
         });

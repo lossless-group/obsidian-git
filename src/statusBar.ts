@@ -80,54 +80,58 @@ export class StatusBar {
         ) {
             this.statusBarEl.empty();
 
-            this.conflictEl = this.statusBarEl.createDiv();
+            this.conflictEl = this.statusBarEl.createDiv({
+                cls: this.base + "conflict-indicator",
+            });
             this.conflictEl.setAttribute("data-tooltip-position", "top");
-            this.conflictEl.style.float = "left";
             this.conflictEl.setAttribute("role", "button");
-            this.conflictEl.onclick = () => this.plugin.openMergeConflictHelp();
+            this.conflictEl.onclick = () => this.openConflictHelp();
             this.conflictEl.onkeydown = (event) => {
                 if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    this.plugin.openMergeConflictHelp();
+                    this.openConflictHelp();
                 }
             };
 
-            this.pausedEl = this.statusBarEl.createDiv();
+            this.pausedEl = this.statusBarEl.createDiv({
+                cls: this.base + "paused-indicator",
+            });
             this.pausedEl.setAttribute("data-tooltip-position", "top");
-            this.pausedEl.style.float = "left";
 
-            this.iconEl = this.statusBarEl.createDiv();
-            this.iconEl.style.float = "left";
+            this.iconEl = this.statusBarEl.createDiv({
+                cls: this.base + "icon",
+            });
 
-            this.textEl = this.statusBarEl.createDiv();
-            this.textEl.style.float = "right";
-            this.textEl.style.marginLeft = "5px";
+            this.textEl = this.statusBarEl.createDiv({
+                cls: this.base + "text",
+            });
         }
 
-        if (this.plugin.state.mergeInProgress) {
-            setIcon(this.conflictEl, "git-merge");
-            this.conflictEl.ariaLabel =
-                "Merge in progress. Select for help resolving and finishing the merge.";
+        const { mergeInProgress, rebaseInProgress } = this.plugin.state;
+        if (mergeInProgress || rebaseInProgress) {
+            setIcon(
+                this.conflictEl,
+                rebaseInProgress ? "git-branch" : "git-merge"
+            );
+            this.conflictEl.ariaLabel = rebaseInProgress
+                ? "Rebase in progress. Select for help continuing or aborting in a terminal."
+                : "Merge in progress. Select for help resolving and finishing the merge.";
             this.conflictEl.tabIndex = 0;
-            this.conflictEl.style.cursor = "pointer";
-            this.conflictEl.style.marginRight = "5px";
             this.conflictEl.addClass(this.base + "conflict");
         } else {
             this.conflictEl.empty();
             this.conflictEl.tabIndex = -1;
-            this.conflictEl.style.cursor = "";
-            this.conflictEl.style.marginRight = "";
+            this.conflictEl.removeClass(this.base + "conflict");
         }
 
         if (this.plugin.localStorage.getPausedAutomatics()) {
             setIcon(this.pausedEl, "pause-circle");
             this.pausedEl.ariaLabel =
                 "Automatic routines are currently paused.";
-            this.pausedEl.style.marginRight = "5px";
             this.pausedEl.addClass(this.base + "paused");
         } else {
             this.pausedEl.empty();
-            this.pausedEl.style.marginRight = "";
+            this.pausedEl.removeClass(this.base + "paused");
         }
 
         if (this.progress) {
@@ -137,7 +141,7 @@ export class StatusBar {
             setIcon(this.iconEl, this.getProgressIcon());
             this.displayProgressText();
             this.statusBarEl.addClass(this.base + "progress");
-            this.addMergeHelpToTooltip();
+            this.addConflictHelpToTooltip();
             return;
         }
 
@@ -188,18 +192,26 @@ export class StatusBar {
                 this.statusBarEl.addClass(this.base + "failed-init");
                 break;
         }
-        this.addMergeHelpToTooltip();
+        this.addConflictHelpToTooltip();
     }
 
-    private addMergeHelpToTooltip(): void {
-        if (!this.plugin.state.mergeInProgress) return;
+    private openConflictHelp(): void {
+        if (this.plugin.state.rebaseInProgress) {
+            this.plugin.openRebaseConflictHelp();
+        } else {
+            this.plugin.openMergeConflictHelp();
+        }
+    }
 
-        const mergeHelp =
-            "Merge in progress. Select the merge icon for help resolving and finishing it.";
+    private addConflictHelpToTooltip(): void {
+        const { mergeInProgress, rebaseInProgress } = this.plugin.state;
+        if (!mergeInProgress && !rebaseInProgress) return;
+
+        const help = rebaseInProgress
+            ? "Rebase in progress. Select the branch icon for help continuing or aborting in a terminal."
+            : "Merge in progress. Select the merge icon for help resolving and finishing it.";
         const current = this.statusBarEl.ariaLabel;
-        this.statusBarEl.ariaLabel = current
-            ? `${mergeHelp}\n${current}`
-            : mergeHelp;
+        this.statusBarEl.ariaLabel = current ? `${help}\n${current}` : help;
     }
 
     private displayProgressText(): void {
